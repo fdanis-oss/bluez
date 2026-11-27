@@ -1,0 +1,816 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: LGPL-2.1-or-later
+
+"""
+Interactive BlueZ helper that:
+
+ - Discovers devices (and lists already known/paired devices immediately,
+   without requiring an active scan).
+ - Collapses devices that are members of the same LE Audio Set (CSIP) into
+   a single entry, preferring the member advertising as discoverable.
+ - Lets the user connect to a device while forcing the BR/EDR or LE
+   bearer, using the per-bearer org.bluez.Bearer.BREDR1/LE1 Connect()
+   method.
+ - Registers as the default org.bluez.Agent1 and auto-accepts pairing for
+   a device if another member of its Set is already paired/bonded.
+
+Note: grouping by LE Audio Set relies on Device1.Sets/org.bluez.DeviceSet1,
+which are experimental BlueZ properties (bluetoothd must run with
+"Experimental = true" in main.conf, or --experimental). Set-aware
+auto-pairing also consults DeviceSet1.ResolvedAddresses (addresses decoded
+from AD type 0x2E / RSI), when available, to recognize a Set's second
+device before it has bonded and shows up in Sets/Devices itself.
+"""
+
+import os
+import sys
+
+import dbus
+import dbus.mainloop.glib
+import dbus.service
+from gi.repository import GLib
+
+BUS_NAME = "org.bluez"
+ADAPTER_IFACE = "org.bluez.Adapter1"
+DEVICE_IFACE = "org.bluez.Device1"
+DEVICE_SET_IFACE = "org.bluez.DeviceSet1"
+AGENT_IFACE = "org.bluez.Agent1"
+AGENT_MANAGER_IFACE = "org.bluez.AgentManager1"
+AGENT_PATH = "/test/le_audio_agent"
+# Per-bearer interfaces exposed on a device object path (when the remote
+# supports that bearer); each has its own Connect() method, so forcing a
+# bearer means calling Connect() on the matching interface directly
+# instead of touching Device1.PreferredBearer.
+BEARER_IFACES = {
+	"bredr": "org.bluez.Bearer.BREDR1",
+	"le": "org.bluez.Bearer.LE1",
+}
+
+# LE Limited/General Discoverable Mode bits in the AD Flags (Core Spec
+# Supplement, Part A, section 1.3).
+FLAG_LE_LIMITED_DISCOVERABLE = 0x01
+FLAG_LE_GENERAL_DISCOVERABLE = 0x02
+FLAG_DISCOVERABLE_MASK = (FLAG_LE_LIMITED_DISCOVERABLE |
+						FLAG_LE_GENERAL_DISCOVERABLE)
+
+class Rejected(dbus.DBusException):
+	_dbus_error_name = "org.bluez.Error.Rejected"
+
+
+class NoAdapterFound(Exception):
+	"""Raised when bluetoothd is reachable on D-Bus but hasn't exported
+	any org.bluez.Adapter1 object yet (e.g. right after it (re)starts,
+	before it has finished bringing up the controller)."""
+
+
+def ask(prompt):
+	try:
+		return input(prompt)
+	except EOFError:
+		return ""
+
+
+class BluetoothState:
+	"""Tracks adapters/devices/sets seen through the ObjectManager and
+	live InterfacesAdded/PropertiesChanged signals."""
+
+	def __init__(self, bus, on_connection_changed=None):
+		self.bus = bus
+		self.devices = {}	# path -> dict of Device1 properties
+		self.sets = {}		# path -> dict of DeviceSet1 properties
+		# path -> set of bearers ("le"/"bredr") whose Bearer.*
+		# interface is currently exposed on that device.
+		self.bearers = {}
+		self.adapter_path = None
+		self.sets_supported = False
+		self.on_connection_changed = on_connection_changed
+		self._signal_matches = []
+
+		self.om = dbus.Interface(bus.get_object(BUS_NAME, "/"),
+					"org.freedesktop.DBus.ObjectManager")
+		try:
+			self._signal_matches.append(self.om.connect_to_signal(
+				"InterfacesAdded", self._interfaces_added))
+			self._signal_matches.append(self.om.connect_to_signal(
+				"InterfacesRemoved",
+				self._interfaces_removed))
+
+			objects = self.om.GetManagedObjects()
+			for path, ifaces in objects.items():
+				if (ADAPTER_IFACE in ifaces and
+							not self.adapter_path):
+					self.adapter_path = path
+				if DEVICE_IFACE in ifaces:
+					self.devices[path] = dict(
+							ifaces[DEVICE_IFACE])
+				if DEVICE_SET_IFACE in ifaces:
+					self.sets[path] = dict(
+						ifaces[DEVICE_SET_IFACE])
+				self.bearers[path] = self._bearers_in(ifaces)
+
+			if not self.adapter_path:
+				raise NoAdapterFound(
+						"No Bluetooth adapter found")
+
+			if self.devices:
+				self.sets_supported = any("Sets" in d
+						for d in self.devices.values())
+
+			self._signal_matches.append(bus.add_signal_receiver(
+				self._properties_changed,
+				dbus_interface="org.freedesktop.DBus.Properties",
+				signal_name="PropertiesChanged",
+				path_keyword="path"))
+		except Exception:
+			# Clean up any signal matches already registered
+			# before re-raising (NoAdapterFound, or a
+			# dbus.DBusException from GetManagedObjects/
+			# connect_to_signal), otherwise this
+			# half-constructed instance's handlers stay
+			# registered on the shared bus connection forever.
+			self.close()
+			raise
+
+	def close(self):
+		"""Removes all D-Bus signal subscriptions made by this
+		instance. Must be called before dropping a BluetoothState
+		(e.g. when bluetoothd restarts and a new one is created),
+		otherwise its handlers stay registered on the shared bus
+		connection and keep firing (duplicated events, stale state
+		updates) alongside the replacement instance's handlers."""
+		for match in self._signal_matches:
+			match.remove()
+		self._signal_matches = []
+
+	def adapter(self):
+		obj = self.bus.get_object(BUS_NAME, self.adapter_path)
+		return dbus.Interface(obj, ADAPTER_IFACE)
+
+	def device_proxy(self, path):
+		return dbus.Interface(self.bus.get_object(BUS_NAME, path),
+								DEVICE_IFACE)
+
+	def device_props(self, path):
+		return dbus.Interface(self.bus.get_object(BUS_NAME, path),
+					"org.freedesktop.DBus.Properties")
+
+	def bearer_proxy(self, path, bearer):
+		return dbus.Interface(self.bus.get_object(BUS_NAME, path),
+							BEARER_IFACES[bearer])
+
+	@staticmethod
+	def _bearers_in(ifaces):
+		return {bearer for bearer, iface in BEARER_IFACES.items()
+							if iface in ifaces}
+
+	def has_bearer(self, device_path, bearer):
+		return bearer in self.bearers.get(device_path, set())
+
+	def _interfaces_added(self, path, interfaces):
+		if DEVICE_IFACE in interfaces:
+			self.devices[path] = dict(interfaces[DEVICE_IFACE])
+			if "Sets" in self.devices[path]:
+				self.sets_supported = True
+		if DEVICE_SET_IFACE in interfaces:
+			self.sets[path] = dict(interfaces[DEVICE_SET_IFACE])
+		added = self._bearers_in(interfaces)
+		if added:
+			self.bearers.setdefault(path, set()).update(added)
+
+	def _interfaces_removed(self, path, interfaces):
+		if DEVICE_IFACE in interfaces:
+			self.devices.pop(path, None)
+			self.bearers.pop(path, None)
+			return
+		if DEVICE_SET_IFACE in interfaces:
+			self.sets.pop(path, None)
+		for bearer, iface in BEARER_IFACES.items():
+			if iface in interfaces:
+				self.bearers.get(path, set()).discard(bearer)
+
+	def _properties_changed(self, interface, changed, invalidated,
+								path=None):
+		if interface == DEVICE_IFACE and path in self.devices:
+			self.devices[path].update(changed)
+			if "Sets" in changed:
+				self.sets_supported = True
+			if "Connected" in changed and self.on_connection_changed:
+				self.on_connection_changed(path,
+							bool(changed["Connected"]))
+		elif interface == DEVICE_SET_IFACE and path in self.sets:
+			self.sets[path].update(changed)
+
+	def set_members(self, set_path):
+		members = self.sets.get(set_path, {}).get("Devices", [])
+		return [m for m in members if m in self.devices]
+
+	def set_of(self, device_path):
+		"""Returns the first set path a device belongs to, or None."""
+		props = self.devices.get(device_path, {})
+		for set_path in props.get("Sets", {}):
+			return set_path
+		return None
+
+	def rank_in_set(self, device_path, set_path):
+		props = self.devices.get(device_path, {})
+		info = props.get("Sets", {}).get(set_path)
+		return info.get("Rank") if info else None
+
+
+	def is_discoverable(self, device_path):
+		flags = self.devices.get(device_path, {}).get(
+						"AdvertisingFlags", [])
+		if not flags:
+			return False
+		return bool(flags[0] & FLAG_DISCOVERABLE_MASK)
+
+	def representative(self, set_path):
+		"""Picks which member of a set should be shown: prefer the
+		member with the LE discoverable AD flag set, otherwise the
+		lowest Rank, otherwise the strongest RSSI."""
+		members = self.set_members(set_path)
+		if not members:
+			return None
+
+		discoverable = [m for m in members if self.is_discoverable(m)]
+		if len(discoverable) == 1:
+			return discoverable[0]
+		candidates = discoverable if discoverable else members
+
+		def sort_key(path):
+			rank = self.rank_in_set(path, set_path)
+			rank = rank if rank is not None else 255
+			rssi = self.devices.get(path, {}).get("RSSI")
+			# Higher RSSI should sort first -> negate it.
+			rssi_key = -rssi if rssi is not None else 0
+			return (rank, rssi_key, path)
+
+		return sorted(candidates, key=sort_key)[0]
+
+	def is_hidden_non_discoverable(self, device_path):
+		"""True for a not-yet-paired LE device that is actively
+		advertising as non-discoverable. Such a device is typically
+		the "other" member of an LE Audio Set whose sibling is
+		advertising as discoverable instead (before bonding, BlueZ
+		can't confirm Set membership via Device1.Sets yet, see
+		representative()/set_of()), so it shouldn't be offered for
+		direct selection on its own."""
+		props = self.devices.get(device_path, {})
+		if props.get("Paired") or props.get("Bonded"):
+			return False
+		flags = props.get("AdvertisingFlags")
+		if not flags:
+			return False
+		return not bool(flags[0] & FLAG_DISCOVERABLE_MASK)
+
+	def visible_devices(self):
+		"""Returns a list of device paths to display: standalone
+		devices plus one representative per known set."""
+		shown_sets = set()
+		result = []
+		for path in self.devices:
+			set_path = self.set_of(path)
+			if set_path:
+				if set_path in shown_sets:
+					continue
+				shown_sets.add(set_path)
+				rep = self.representative(set_path)
+				result.append(rep if rep else path)
+			elif not self.is_hidden_non_discoverable(path):
+				result.append(path)
+		return result
+
+	def siblings(self, device_path):
+		set_path = self.set_of(device_path)
+		members = set()
+		if set_path:
+			members.update(self.set_members(set_path))
+		members.update(self.resolved_siblings(device_path))
+		members.discard(device_path)
+		return list(members)
+
+	def bredr_connect_target(self, device_path):
+		"""If device_path doesn't itself expose the BR/EDR Bearer
+		interface but a member of its Set does, returns that
+		member's path instead. Some LE Audio Sets only expose the
+		BR/EDR dual-mode bearer on one member (e.g. one earbud
+		acting as the classic-audio master), so that's the one that
+		must be used to connect over BR/EDR. Returns device_path
+		unchanged otherwise."""
+		if self.has_bearer(device_path, "bredr"):
+			return device_path
+		for path in self.siblings(device_path):
+			if self.has_bearer(path, "bredr"):
+				return path
+		return device_path
+
+	def path_for_address(self, address):
+		for path, props in self.devices.items():
+			if props.get("Address") == address:
+				return path
+		return None
+
+	def resolved_siblings(self, device_path):
+		"""Returns device paths whose address has been resolved
+		(DeviceSet1.ResolvedAddresses, decoded from AD type 0x2E
+		RSI) into the same set as device_path's address. Unlike
+		set_members()/Sets, this can include a sibling that hasn't
+		bonded yet (and so doesn't appear in Devices/Sets), which is
+		what lets the agent recognize a Set's second device while
+		its pairing is still in flight (see _set_already_in_progress
+		in Agent)."""
+		address = self.devices.get(device_path, {}).get("Address")
+		if not address:
+			return []
+		result = set()
+		for props in self.sets.values():
+			resolved = props.get("ResolvedAddresses", [])
+			if address not in resolved:
+				continue
+			for other in resolved:
+				if other == address:
+					continue
+				path = self.path_for_address(other)
+				if path:
+					result.add(path)
+		return list(result)
+
+
+class Agent(dbus.service.Object):
+	def __init__(self, bus, path, state):
+		super().__init__(bus, path)
+		self.state = state
+
+	def _set_trusted(self, device):
+		self.state.device_props(device).Set(DEVICE_IFACE, "Trusted",
+								True)
+
+	def _set_already_in_progress(self, device):
+		"""True if another member of this device's Set is already
+		Paired or Bonded, meaning we can auto-accept this pairing.
+		Siblings are resolved both from the confirmed Device1.Sets/
+		DeviceSet1.Devices membership and from DeviceSet1's
+		ResolvedAddresses (RSI/AD type 0x2E matches), so the second
+		device of a Set being paired for the very first time -
+		before it has bonded and appears in Sets/Devices itself -
+		is still recognized as soon as bluetoothd resolves its
+		address against the first device's SIRK."""
+		for sibling in self.state.siblings(device):
+			props = self.state.devices.get(sibling, {})
+			if props.get("Paired") or props.get("Bonded"):
+				return True
+		return False
+
+	@dbus.service.method(AGENT_IFACE, in_signature="", out_signature="")
+	def Release(self):
+		print("Agent: Release")
+
+	@dbus.service.method(AGENT_IFACE, in_signature="o", out_signature="s")
+	def RequestPinCode(self, device):
+		print("Agent: RequestPinCode (%s)" % device)
+		self._set_trusted(device)
+		return ask("Enter PIN Code: ")
+
+	@dbus.service.method(AGENT_IFACE, in_signature="os", out_signature="")
+	def DisplayPinCode(self, device, pincode):
+		print("Agent: DisplayPinCode (%s, %s)" % (device, pincode))
+
+	@dbus.service.method(AGENT_IFACE, in_signature="o", out_signature="u")
+	def RequestPasskey(self, device):
+		print("Agent: RequestPasskey (%s)" % device)
+		if self._set_already_in_progress(device):
+			print("Agent: device is part of an already-paired "
+								"set, but a"
+				" passkey cannot be auto-generated; prompting")
+		self._set_trusted(device)
+		return dbus.UInt32(ask("Enter passkey: "))
+
+	@dbus.service.method(AGENT_IFACE, in_signature="ouq",
+							out_signature="")
+	def DisplayPasskey(self, device, passkey, entered):
+		print("Agent: DisplayPasskey (%s, %06u entered %u)" %
+						(device, passkey, entered))
+
+	@dbus.service.method(AGENT_IFACE, in_signature="ou",
+							out_signature="")
+	def RequestConfirmation(self, device, passkey):
+		print("Agent: RequestConfirmation (%s, %06d)" %
+							(device, passkey))
+		if self._set_already_in_progress(device):
+			print("Agent: auto-confirming, a sibling set member "
+							"is already paired")
+			self._set_trusted(device)
+			return
+		confirm = ask("Confirm passkey (yes/no): ")
+		if confirm == "yes":
+			self._set_trusted(device)
+			return
+		raise Rejected("Passkey doesn't match")
+
+	@dbus.service.method(AGENT_IFACE, in_signature="o", out_signature="")
+	def RequestAuthorization(self, device):
+		print("Agent: RequestAuthorization (%s)" % device)
+		if self._set_already_in_progress(device):
+			print("Agent: auto-authorizing, a sibling set member "
+							"is already paired")
+			self._set_trusted(device)
+			return
+		auth = ask("Authorize pairing? (yes/no): ")
+		if auth == "yes":
+			self._set_trusted(device)
+			return
+		raise Rejected("Pairing rejected")
+
+	@dbus.service.method(AGENT_IFACE, in_signature="", out_signature="")
+	def Cancel(self):
+		print("Agent: Cancel")
+
+
+def register_agent(bus, state, capability="KeyboardDisplay"):
+	agent = Agent(bus, AGENT_PATH, state)
+	manager = dbus.Interface(bus.get_object(BUS_NAME, "/org/bluez"),
+							AGENT_MANAGER_IFACE)
+	manager.RegisterAgent(AGENT_PATH, capability)
+	manager.RequestDefaultAgent(AGENT_PATH)
+	print("Agent registered (capability=%s)" % capability)
+	return agent
+
+
+def format_device_line(index, path, state):
+	props = state.devices.get(path, {})
+	address = props.get("Address", "??:??:??:??:??:??")
+	name = props.get("Name") or props.get("Alias") or "(unknown)"
+	rssi = props.get("RSSI")
+	paired = "paired" if props.get("Paired") else ""
+	bonded = "bonded" if props.get("Bonded") else ""
+	connected = "connected" if props.get("Connected") else ""
+	bearer = props.get("PreferredBearer")
+
+	flags = ", ".join(f for f in (paired, bonded, connected) if f)
+	set_path = state.set_of(path)
+	if set_path:
+		members = sorted(state.devices.get(m, {}).get("Address", m)
+					for m in state.set_members(set_path))
+		address = "[%s]" % " ".join(members)
+
+	line = "%2d) %-30s  %-37s" % (index, name, address)
+	if rssi is not None:
+		line += "  rssi=%d" % rssi
+	if bearer:
+		line += "  bearer=%s" % bearer
+	if flags:
+		line += "  (%s)" % flags
+	return line
+
+
+def print_devices(state):
+	paths = state.visible_devices()
+	if not paths:
+		print("(no devices yet; try 'scan')")
+		return []
+	for i, path in enumerate(paths):
+		print(format_device_line(i, path, state))
+	return paths
+
+
+def print_single_device_info(state, path, indent=""):
+	props = state.devices.get(path, {})
+	address = props.get("Address", path)
+	bearer = props.get("PreferredBearer", "n/a")
+	paired = bool(props.get("Paired"))
+	bonded = bool(props.get("Bonded"))
+	print("%s%s  bearer=%s  paired=%s  bonded=%s" %
+				(indent, address, bearer, paired, bonded))
+
+
+def print_device_info(state, path):
+	props = state.devices.get(path, {})
+	name = props.get("Name") or props.get("Alias") or "(unknown)"
+	set_path = state.set_of(path)
+
+	if not set_path:
+		print(name + ":")
+		print_single_device_info(state, path, indent="  ")
+		return
+
+	members = sorted(state.set_members(set_path),
+			key=lambda m: state.devices.get(m, {}).get(
+								"Address", m))
+	print("%s (set of %d):" % (name, len(members)))
+	for member in members:
+		print_single_device_info(state, member, indent="  ")
+
+
+def connect_device(bus, state, path, bearer):
+	if bearer != "le":
+		# Only redirect towards the BR/EDR-capable Set member when
+		# the caller isn't explicitly forcing LE; an explicit
+		# "connect <idx> le" must stay on the originally selected
+		# device.
+		resolved = state.bredr_connect_target(path)
+		if resolved != path:
+			print("Note: using %s (exposes the BR/EDR bearer) "
+				"to connect instead of %s" %
+				(state.devices.get(resolved, {}).get(
+							"Address", resolved),
+				state.devices.get(path, {}).get(
+							"Address", path)))
+			path = resolved
+
+	props = state.devices.get(path, {})
+	address = props.get("Address")
+
+	if bearer and not state.has_bearer(path, bearer):
+		print("Device does not expose the %s bearer; ignoring "
+			"bearer request" % bearer)
+		bearer = None
+
+	if bearer:
+		dev = state.bearer_proxy(path, bearer)
+	else:
+		dev = state.device_proxy(path)
+	try:
+		dev.Connect()
+		print("Connected to %s" % address)
+	except dbus.DBusException as e:
+		print("Connect failed: %s" % e)
+
+
+def remove_device(state, path):
+	props = state.devices.get(path, {})
+	address = props.get("Address", path)
+
+	to_remove = [path]
+	siblings = state.siblings(path)
+	if siblings:
+		print("%s is part of a Set with %d other member(s); "
+			"removing them all" % (address, len(siblings)))
+		to_remove.extend(siblings)
+
+	adapter = state.adapter()
+	for dev_path in to_remove:
+		dev_props = state.devices.get(dev_path, {})
+		dev_address = dev_props.get("Address", dev_path)
+		try:
+			adapter.RemoveDevice(dev_path)
+			# RemoveDevice() is a blocking call that doesn't pump
+			# the GLib mainloop, so the InterfacesRemoved signal
+			# for this path may not be dispatched yet; update our
+			# local state immediately instead of waiting for it.
+			state.devices.pop(dev_path, None)
+			state.bearers.pop(dev_path, None)
+			print("Removed device %s" % dev_address)
+		except dbus.DBusException as e:
+			print("Failed to remove %s: %s" % (dev_address, e))
+
+
+
+def print_help():
+	print("""
+Commands:
+  list                 show known/discovered devices (sets collapsed)
+  scan [on|off]        start/stop discovery (default: toggle)
+  info <idx>           show bearer/paired/bonded (per sibling if a set)
+  connect <idx> [le|bredr]   connect, optionally forcing the bearer
+  remove <idx>         remove (unpair/forget) a device
+  help                 show this help
+  quit                 exit
+""")
+
+
+def main():
+	dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+	bus = dbus.SystemBus()
+
+	mainloop = GLib.MainLoop()
+	ctx = {
+		"state": None,		# BluetoothState, once bluetoothd is up
+		"agent": None,
+		"scanning": False,
+		"last_listed": [],
+		"adapter_watch": None,	# pending wait_for_adapter() signal match
+	}
+
+	def print_prompt():
+		sys.stdout.write("> ")
+		sys.stdout.flush()
+
+	def clear_adapter_watch():
+		if ctx["adapter_watch"] is not None:
+			ctx["adapter_watch"].remove()
+			ctx["adapter_watch"] = None
+
+	def on_device_connection_changed(path, connected):
+		props = ctx["state"].devices.get(path, {}) if ctx["state"] \
+									else {}
+		address = props.get("Address", path)
+		name = props.get("Name") or props.get("Alias") or ""
+		label = "%s (%s)" % (address, name) if name else address
+		print("\n%s: %s" % ("Connected" if connected else
+						"Disconnected", label))
+		print_prompt()
+
+	def wait_for_adapter():
+		"""Waits, without polling, until bluetoothd exports an
+		org.bluez.Adapter1 object, then calls init_bluez(). Needed
+		because bluetoothd may acquire the org.bluez bus name before
+		it has finished bringing up/exporting its adapter(s)."""
+		# Clear any watch left over from an earlier call (e.g. if
+		# bluetoothd disappeared again before an adapter ever showed
+		# up) so at most one stays registered; otherwise duplicate
+		# watches would each call init_bluez() once the adapter
+		# finally appears.
+		clear_adapter_watch()
+
+		om = dbus.Interface(bus.get_object(BUS_NAME, "/"),
+					"org.freedesktop.DBus.ObjectManager")
+		try:
+			objects = om.GetManagedObjects()
+		except dbus.DBusException:
+			objects = {}
+
+		if any(ADAPTER_IFACE in ifaces
+					for ifaces in objects.values()):
+			init_bluez()
+			return
+
+		def handler(path, interfaces):
+			if ADAPTER_IFACE in interfaces:
+				clear_adapter_watch()
+				init_bluez()
+
+		ctx["adapter_watch"] = bus.add_signal_receiver(handler,
+				dbus_interface=
+					"org.freedesktop.DBus.ObjectManager",
+				signal_name="InterfacesAdded",
+				bus_name=BUS_NAME)
+
+	def init_bluez():
+		if ctx["agent"] is not None:
+			# Guard against a name-owner transition that skips
+			# the "disappeared" (empty owner) callback.
+			ctx["agent"].remove_from_connection()
+			ctx["agent"] = None
+		if ctx["state"] is not None:
+			ctx["state"].close()
+			ctx["state"] = None
+		try:
+			ctx["state"] = BluetoothState(bus,
+					on_connection_changed=
+						on_device_connection_changed)
+		except NoAdapterFound:
+			# Race: the adapter disappeared again between
+			# wait_for_adapter()'s check and here; go back to
+			# waiting instead of giving up. ctx["state"] is
+			# already None (cleared above), so commands are
+			# correctly treated as "bluetoothd not ready yet"
+			# in the meantime.
+			wait_for_adapter()
+			return
+		except dbus.DBusException as e:
+			print("Could not initialize BlueZ state: %s" % e)
+			ctx["state"] = None
+			return
+		ctx["scanning"] = False
+		ctx["agent"] = register_agent(bus, ctx["state"])
+		if not ctx["state"].sets_supported:
+			print("Note: no device currently exposes "
+				"Device1.Sets; LE Audio Set grouping requires "
+				"bluetoothd to run with Experimental=true "
+				"(main.conf) or --experimental.")
+		ctx["last_listed"] = print_devices(ctx["state"])
+
+	def on_bluez_owner_changed(new_owner):
+		was_connected = ctx["state"] is not None
+		if new_owner:
+			print("\norg.bluez is available, connecting...")
+			wait_for_adapter()
+		elif was_connected:
+			print("\norg.bluez disappeared (bluetoothd stopped); "
+						"waiting for it to come back")
+			if ctx["agent"] is not None:
+				# Unregister the object-path handler now;
+				# otherwise re-creating an Agent at the same
+				# path once bluetoothd comes back fails with
+				# "there is already a handler" since the
+				# handler is tied to this bus connection, not
+				# to bluetoothd's lifetime.
+				ctx["agent"].remove_from_connection()
+			ctx["state"].close()
+			ctx["state"] = None
+			ctx["agent"] = None
+			ctx["scanning"] = False
+		else:
+			return	# still waiting for the first appearance
+		print_prompt()
+
+	# watch_name_owner fires immediately with the current owner (or ""
+	# if none), and again whenever bluetoothd starts/stops/restarts.
+	bus.watch_name_owner(BUS_NAME, on_bluez_owner_changed)
+
+	print_help()
+	print("Waiting for org.bluez (bluetoothd) to be available...")
+
+	def handle_command(line):
+		args = line.strip().split()
+		if not args:
+			return True
+		cmd = args[0].lower()
+
+		if cmd in ("quit", "exit"):
+			return False
+		elif cmd == "help":
+			print_help()
+			return True
+
+		state = ctx["state"]
+		if state is None:
+			print("bluetoothd is not available yet")
+			return True
+
+		if cmd == "list":
+			ctx["last_listed"] = print_devices(state)
+		elif cmd == "scan":
+			want_on = not ctx["scanning"]
+			if len(args) > 1:
+				want_on = args[1].lower() in ("on", "start")
+			try:
+				if want_on and not ctx["scanning"]:
+					state.adapter().StartDiscovery()
+					ctx["scanning"] = True
+					print("Discovery started")
+				elif not want_on and ctx["scanning"]:
+					state.adapter().StopDiscovery()
+					ctx["scanning"] = False
+					print("Discovery stopped")
+			except dbus.DBusException as e:
+				print("Scan error: %s" % e)
+		elif cmd == "connect":
+			if len(args) < 2:
+				print("Usage: connect <idx> [le|bredr]")
+				return True
+			try:
+				idx = int(args[1])
+				path = ctx["last_listed"][idx]
+			except (ValueError, IndexError):
+				print("Invalid index; run 'list' first")
+				return True
+			bearer = args[2].lower() if len(args) > 2 else None
+			if bearer and bearer not in ("le", "bredr"):
+				print("Bearer must be 'le' or 'bredr'")
+				return True
+			connect_device(bus, state, path, bearer)
+		elif cmd == "info":
+			if len(args) < 2:
+				print("Usage: info <idx>")
+				return True
+			try:
+				idx = int(args[1])
+				path = ctx["last_listed"][idx]
+			except (ValueError, IndexError):
+				print("Invalid index; run 'list' first")
+				return True
+			print_device_info(state, path)
+		elif cmd == "remove":
+			if len(args) < 2:
+				print("Usage: remove <idx>")
+				return True
+			try:
+				idx = int(args[1])
+				path = ctx["last_listed"][idx]
+			except (ValueError, IndexError):
+				print("Invalid index; run 'list' first")
+				return True
+			remove_device(state, path)
+			ctx["last_listed"] = print_devices(state)
+		else:
+			print("Unknown command: %s (try 'help')" % cmd)
+		return True
+
+	def on_stdin(source, condition):
+		try:
+			chunk = os.read(sys.stdin.fileno(), 4096)
+		except OSError:
+			chunk = b""
+		if not chunk:
+			mainloop.quit()
+			return False
+		for line in chunk.decode(errors="replace").splitlines():
+			if not handle_command(line):
+				mainloop.quit()
+				return False
+		print_prompt()
+		return True
+
+	print_prompt()
+	GLib.io_add_watch(sys.stdin, GLib.IO_IN, on_stdin)
+
+	try:
+		mainloop.run()
+	except KeyboardInterrupt:
+		pass
+
+
+if __name__ == "__main__":
+	main()
+
