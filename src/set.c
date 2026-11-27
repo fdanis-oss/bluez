@@ -48,6 +48,7 @@ struct btd_device_set {
 	bool auto_connect;
 	struct queue *devices;
 	struct btd_device *device;
+	struct queue *resolved_addresses;
 };
 
 static DBusMessage *set_disconnect(DBusConnection *conn, DBusMessage *msg,
@@ -151,6 +152,31 @@ static gboolean get_size(const GDBusPropertyTable *property,
 	return TRUE;
 }
 
+static void append_resolved_address(void *data, void *user_data)
+{
+	const char *addr = data;
+	DBusMessageIter *entry = user_data;
+
+	dbus_message_iter_append_basic(entry, DBUS_TYPE_STRING, &addr);
+}
+
+static gboolean get_resolved_addresses(const GDBusPropertyTable *property,
+					DBusMessageIter *iter, void *data)
+{
+	struct btd_device_set *set = data;
+	DBusMessageIter entry;
+
+	dbus_message_iter_open_container(iter, DBUS_TYPE_ARRAY,
+					DBUS_TYPE_STRING_AS_STRING, &entry);
+
+	queue_foreach(set->resolved_addresses, append_resolved_address,
+								&entry);
+
+	dbus_message_iter_close_container(iter, &entry);
+
+	return TRUE;
+}
+
 static const GDBusPropertyTable set_properties[] = {
 	{ "Adapter", "o", get_adapter, NULL, NULL,
 			G_DBUS_PROPERTY_FLAG_EXPERIMENTAL },
@@ -160,6 +186,8 @@ static const GDBusPropertyTable set_properties[] = {
 			G_DBUS_PROPERTY_FLAG_EXPERIMENTAL },
 	{ "Size", "y", get_size, NULL, NULL,
 			G_DBUS_PROPERTY_FLAG_EXPERIMENTAL },
+	{ "ResolvedAddresses", "as", get_resolved_addresses, NULL, NULL,
+			G_DBUS_PROPERTY_FLAG_EXPERIMENTAL },
 	{}
 };
 
@@ -168,8 +196,31 @@ static void set_free(void *data)
 	struct btd_device_set *set = data;
 
 	queue_destroy(set->devices, NULL);
+	queue_destroy(set->resolved_addresses, g_free);
 	g_free(set->path);
 	free(set);
+}
+
+static bool resolved_address_match(const void *data, const void *match_data)
+{
+	return !strcmp(data, match_data);
+}
+
+static void set_add_resolved_address(struct btd_device_set *set,
+						struct btd_device *device)
+{
+	char addr[18];
+
+	ba2str(device_get_address(device), addr);
+
+	if (queue_find(set->resolved_addresses, resolved_address_match, addr))
+		return;
+
+	queue_push_tail(set->resolved_addresses, g_strdup(addr));
+
+	g_dbus_emit_property_changed(btd_get_dbus_connection(), set->path,
+					BTD_DEVICE_SET_INTERFACE,
+					"ResolvedAddresses");
 }
 
 static struct btd_device_set *set_new(struct btd_device *device,
@@ -183,6 +234,7 @@ static struct btd_device_set *set_new(struct btd_device *device,
 	set->size = size;
 	set->auto_connect = true;
 	set->devices = queue_new();
+	set->resolved_addresses = queue_new();
 	queue_push_tail(set->devices, device);
 	set->path = g_strdup_printf("%s/set_%02x%02x%02x%02x%02x%02x%02x%02x"
 					"%02x%02x%02x%02x%02x%02x%02x%02x",
@@ -203,6 +255,8 @@ static struct btd_device_set *set_new(struct btd_device *device,
 		set_free(set);
 		return NULL;
 	}
+
+	set_add_resolved_address(set, device);
 
 	return set;
 }
@@ -253,6 +307,8 @@ static void set_add(struct btd_device_set *set, struct btd_device *device)
 					BTD_DEVICE_SET_INTERFACE, "Devices");
 
 done:
+	set_add_resolved_address(set, device);
+
 	/* Check if set is marked to auto-connect */
 	if (btd_device_is_connected(device) && set->auto_connect)
 		set_connect_next(set);
@@ -281,6 +337,8 @@ static void foreach_rsi(void *data, void *user_data)
 
 	if (memcmp(ad->data, res, sizeof(res)))
 		return;
+
+	set_add_resolved_address(set, set->device);
 
 	/* Attempt to use existing gatt_db from set if device has never been
 	 * connected before.
