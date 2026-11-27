@@ -69,3 +69,12 @@ byte Size [read-only, experimental]
 ```````````````````````````````````
 
 Set members size.
+
+array(string) ResolvedAddresses [read-only, experimental]
+``````````````````````````````````````````````````````````
+
+List of Bluetooth addresses whose Resolvable Set Identifier (RSI, AD type
+0x2E) has been resolved against this set's SIRK, whether or not the
+corresponding device has been added to **Devices**. Entries accumulate for
+the lifetime of the set and are never removed, even if the device stops
+advertising.
