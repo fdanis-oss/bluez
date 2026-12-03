@@ -1333,8 +1333,13 @@ static void confirm_cb(GIOChannel *io, gpointer user_data)
 
 	dev = btd_service_get_user_data(service);
 	connect_data = dev->pending_connect;
-	if (!connect_data)
-		goto drop;
+
+	if (!connect_data) {
+		connect_data = g_new0(struct connect_data, 1);
+		connect_data->dev = dev;
+		connect_data->ref_count = 1;
+		dev->pending_connect = connect_data;
+	}
 
 	voice = dev->codec == 1 ? BT_VOICE_CVSD_16BIT : BT_VOICE_TRANSPARENT;
 
