@@ -80,6 +80,7 @@ struct connect_data {
 	GIOChannel *io;
 	guint source_id;
 	unsigned int ref_count;
+	bool completed;
 };
 
 struct hfp_device {
@@ -218,8 +219,10 @@ static void connect_data_unref(gpointer data)
 
 static void sco_connect_complete(struct connect_data *connect_data, int status)
 {
-	if (!connect_data)
+	if (!connect_data || connect_data->completed)
 		return;
+
+	connect_data->completed = true;
 
 	if (connect_data->dev->pending_connect == connect_data)
 		connect_data->dev->pending_connect = NULL;
@@ -1205,6 +1208,12 @@ static void sco_connect_cb(GIOChannel *io, GError *err, gpointer user_data)
 	char *path = NULL;
 	uint16_t imtu, omtu;
 
+	if (connect_data->completed) {
+		if (io)
+			g_io_channel_shutdown(io, TRUE, NULL);
+		return;
+	}
+
 	if (err) {
 		error("Connecting failed: %s\n", err->message);
 		sco_connect_complete(connect_data, -EIO);
@@ -1297,6 +1306,7 @@ static void confirm_cb(GIOChannel *io, gpointer user_data)
 	struct btd_device *device;
 	struct btd_service *service;
 	struct hfp_device *dev = NULL;
+	struct connect_data *connect_data;
 	int voice;
 	GError *err = NULL;
 
@@ -1322,6 +1332,10 @@ static void confirm_cb(GIOChannel *io, gpointer user_data)
 		goto drop;
 
 	dev = btd_service_get_user_data(service);
+	connect_data = dev->pending_connect;
+	if (!connect_data)
+		goto drop;
+
 	voice = dev->codec == 1 ? BT_VOICE_CVSD_16BIT : BT_VOICE_TRANSPARENT;
 
 	if (!bt_io_set(io, &err, BT_IO_OPT_VOICE, voice, BT_IO_OPT_INVALID)) {
@@ -1331,8 +1345,9 @@ static void confirm_cb(GIOChannel *io, gpointer user_data)
 		goto drop;
 	}
 
-	if (!bt_io_accept(io, sco_connect_cb, dev->pending_connect, NULL,
-								&err)) {
+	if (!bt_io_accept(io, sco_connect_cb, connect_data_ref(connect_data),
+						connect_data_unref, &err)) {
+		connect_data_unref(connect_data);
 		error("bt_io_accept() failed: %s", err->message);
 		g_error_free(err);
 		goto drop;
