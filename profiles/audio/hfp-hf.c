@@ -1531,6 +1531,7 @@ bool hfp_hf_sco_cancel(struct hfp_device *dev, unsigned int id,
 	 */
 	dev->pending_connect->cb = NULL;
 	dev->pending_connect->cb_user_data = NULL;
+	dev->pending_connect->resume_token = NULL;
 
 	return true;
 }
