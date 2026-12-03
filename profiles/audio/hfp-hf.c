@@ -77,6 +77,9 @@ struct connect_data {
 	void (*cb)(int status, void *data);
 	void *cb_user_data;
 	const void *resume_token;
+	GIOChannel *io;
+	guint source_id;
+	unsigned int ref_count;
 };
 
 struct hfp_device {
@@ -196,6 +199,23 @@ static bool call_id_cmp(const void *data, const void *match_data)
 	return call->idx == id;
 }
 
+static struct connect_data *connect_data_ref(struct connect_data *connect_data)
+{
+	connect_data->ref_count++;
+
+	return connect_data;
+}
+
+static void connect_data_unref(gpointer data)
+{
+	struct connect_data *connect_data = data;
+
+	if (--connect_data->ref_count)
+		return;
+
+	g_free(connect_data);
+}
+
 static void sco_connect_complete(struct connect_data *connect_data, int status)
 {
 	if (!connect_data)
@@ -204,10 +224,15 @@ static void sco_connect_complete(struct connect_data *connect_data, int status)
 	if (connect_data->dev->pending_connect == connect_data)
 		connect_data->dev->pending_connect = NULL;
 
+	if (connect_data->io) {
+		g_io_channel_unref(connect_data->io);
+		connect_data->io = NULL;
+	}
+
 	if (connect_data->cb)
 		connect_data->cb(status, connect_data->cb_user_data);
 
-	g_free(connect_data);
+	connect_data_unref(connect_data);
 }
 
 static void dial_complete(enum hfp_result res, enum hfp_error cme_err,
@@ -245,8 +270,19 @@ static void device_destroy(struct hfp_device *dev)
 		dial_complete(HFP_RESULT_ERROR,
 				HFP_ERROR_NO_CONNECTION_TO_PHONE, dev);
 
-	if (dev->pending_connect)
-		sco_connect_complete(dev->pending_connect, -ENOTCONN);
+	if (dev->pending_connect) {
+		struct connect_data *connect_data = dev->pending_connect;
+
+		if (connect_data->source_id) {
+			g_source_remove(connect_data->source_id);
+			connect_data->source_id = 0;
+		}
+
+		if (connect_data->io)
+			g_io_channel_shutdown(connect_data->io, TRUE, NULL);
+
+		sco_connect_complete(connect_data, -ENOTCONN);
+	}
 
 	if (dev->hf) {
 		hfp_hf_unref(dev->hf);
@@ -1405,13 +1441,8 @@ static gboolean sco_start_cb(gpointer data)
 {
 	struct connect_data *connect_data = data;
 
-	if (connect_data->dev->pending_connect == connect_data)
-		connect_data->dev->pending_connect = NULL;
-
-	if (connect_data->cb)
-		connect_data->cb(0, connect_data->cb_user_data);
-
-	g_free(connect_data);
+	connect_data->source_id = 0;
+	sco_connect_complete(connect_data, 0);
 
 	return FALSE;
 }
@@ -1436,6 +1467,7 @@ unsigned int hfp_hf_sco_start(struct hfp_device *dev, void *cb,
 	connect_data->cb = cb;
 	connect_data->cb_user_data = user_data;
 	connect_data->resume_token = resume_token;
+	connect_data->ref_count = 1;
 	dev->pending_connect = connect_data;
 
 	src = telephony_get_src(dev->telephony);
@@ -1446,7 +1478,9 @@ unsigned int hfp_hf_sco_start(struct hfp_device *dev, void *cb,
 						connect_data))
 			goto done;
 
-		io = bt_io_connect(sco_connect_cb, connect_data, NULL, &err,
+		connect_data_ref(connect_data);
+		io = bt_io_connect(sco_connect_cb, connect_data,
+			connect_data_unref, &err,
 			BT_IO_OPT_SOURCE_BDADDR, &src,
 			BT_IO_OPT_DEST_BDADDR, &dst,
 			BT_IO_OPT_SEC_LEVEL, BT_IO_SEC_MEDIUM,
@@ -1455,11 +1489,16 @@ unsigned int hfp_hf_sco_start(struct hfp_device *dev, void *cb,
 			error("%s", err->message);
 			g_error_free(err);
 			dev->pending_connect = NULL;
-			g_free(connect_data);
+			connect_data_unref(connect_data);
+			connect_data_unref(connect_data);
 			return 0;
 		}
+
+		connect_data->io = io;
 	} else {
-		g_idle_add(sco_start_cb, connect_data);
+		connect_data->source_id = g_idle_add_full(G_PRIORITY_DEFAULT_IDLE,
+				sco_start_cb, connect_data_ref(connect_data),
+				connect_data_unref);
 	}
 
 done:
