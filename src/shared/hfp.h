@@ -145,6 +145,29 @@ typedef void (*hfp_disconnect_func_t)(void *user_data);
 
 struct hfp_gw;
 
+struct hfp_gw_call {
+	uint8_t	index;
+	uint8_t direction;
+	uint8_t status;
+	uint8_t mode;
+	uint8_t mpty;
+	char number[255];
+	uint8_t type;
+};
+
+struct hfp_gw_callbacks {
+	uint32_t (*get_features)(void *user_data);
+	void (*session_ready)(enum hfp_result result, enum hfp_error cme_err,
+							void *user_data);
+	void (*get_indicators)(bool *service, bool *call, uint8_t *callsetup,
+					uint8_t *callheld, uint8_t *signal,
+					bool *roam, void *user_data);
+	uint8_t (*get_supported_chld)(void *user_data);
+	const char *(*get_operator_name)(void *user_data);
+	uint8_t (*get_calls_status)(void *user_data,
+						struct hfp_gw_call ***calls);
+};
+
 struct hfp_gw *hfp_gw_new(int fd);
 
 struct hfp_gw *hfp_gw_ref(struct hfp_gw *hfp);
@@ -177,6 +200,10 @@ bool hfp_gw_register(struct hfp_gw *hfp, hfp_result_func_t callback,
 						void *user_data,
 						hfp_destroy_func_t destroy);
 bool hfp_gw_unregister(struct hfp_gw *hfp, const char *prefix);
+
+bool hfp_gw_session_register(struct hfp_gw *hfp,
+				struct hfp_gw_callbacks *callbacks,
+				void *callbacks_data);
 
 bool hfp_context_get_number(struct hfp_context *context,
 							unsigned int *val);

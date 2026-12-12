@@ -61,6 +61,17 @@ struct hfp_gw {
 
 	bool in_disconnect;
 	bool destroyed;
+
+	struct hfp_gw_callbacks *callbacks;
+	void *callbacks_data;
+
+	uint32_t gw_features;
+	uint32_t features;
+	bool indicator_events;
+	bool extended_errors;
+	bool calling_line_id;
+	bool call_waiting_notif;
+	bool nrec;
 };
 
 typedef void (*ciev_func_t)(uint8_t val, void *user_data);
@@ -239,7 +250,7 @@ static void handle_unknown_at_command(struct hfp_gw *hfp,
 		hfp->result_pending = true;
 		hfp->command_callback(data, hfp->command_data);
 	} else {
-		hfp_gw_send_result(hfp, HFP_RESULT_ERROR);
+		hfp_gw_send_error(hfp, HFP_ERROR_OPERATION_NOT_SUPPORTED);
 	}
 }
 
@@ -615,7 +626,7 @@ static bool can_read_data(struct io *io, void *user_data)
 	ssize_t bytes_read;
 
 	bytes_read = ringbuf_read(hfp->read_buf, hfp->fd);
-	if (bytes_read < 0)
+	if (bytes_read <= 0)
 		return false;
 
 	if (hfp->result_pending)
@@ -822,8 +833,14 @@ bool hfp_gw_send_error(struct hfp_gw *hfp, enum hfp_error error)
 	if (!hfp)
 		return false;
 
-	if (ringbuf_printf(hfp->write_buf, "\r\n+CME ERROR: %u\r\n", error) < 0)
-		return false;
+	if (hfp->extended_errors) {
+		if (ringbuf_printf(hfp->write_buf, "\r\n+CME ERROR: %u\r\n",
+								error) < 0)
+			return false;
+	} else {
+		if (ringbuf_printf(hfp->write_buf, "\r\nERROR\r\n") < 0)
+			return false;
+	}
 
 	wakeup_writer(hfp);
 
@@ -934,6 +951,483 @@ bool hfp_gw_unregister(struct hfp_gw *hfp, const char *prefix)
 	return true;
 }
 
+static void ccwa_cmd(struct hfp_context *context,
+				enum hfp_gw_cmd_type type, void *user_data)
+{
+	struct hfp_gw *hfp = user_data;
+
+	DBG(hfp, "");
+
+	if (type == HFP_GW_CMD_TYPE_SET) {
+		unsigned int values;
+
+		if (hfp_context_get_number(context, &values) &&
+				values <= 1) {
+			hfp->call_waiting_notif = !!values;
+			hfp_gw_send_result(hfp, HFP_RESULT_OK);
+			return;
+		}
+	}
+
+	hfp_gw_send_error(hfp, HFP_ERROR_OPERATION_NOT_ALLOWED);
+}
+
+static bool _chld_test_cmd(enum hfp_gw_cmd_type type, void *user_data)
+{
+	struct hfp_gw *hfp = user_data;
+	uint8_t chlds, i;
+	char result[16];
+
+	if (type != HFP_GW_CMD_TYPE_TEST ||
+			!hfp->callbacks->get_supported_chld) {
+		hfp_gw_send_error(hfp, HFP_ERROR_OPERATION_NOT_ALLOWED);
+		return false;
+	}
+
+	chlds = hfp->callbacks->get_supported_chld(hfp->callbacks_data);
+	i = 0;
+	if (chlds & HFP_CHLD_0)
+		result[i++] = '0';
+	if (chlds & HFP_CHLD_1) {
+		if (i > 0)
+			result[i++] = ',';
+		result[i++] = '1';
+	}
+	if (chlds & HFP_CHLD_2) {
+		if (i > 0)
+			result[i++] = ',';
+		result[i++] = '2';
+	}
+	if (chlds & HFP_CHLD_3) {
+		if (i > 0)
+			result[i++] = ',';
+		result[i++] = '3';
+	}
+	if (chlds & HFP_CHLD_4) {
+		if (i > 0)
+			result[i++] = ',';
+		result[i++] = '4';
+	}
+	if (chlds & HFP_CHLD_1x) {
+		if (i > 0)
+			result[i++] = ',';
+		result[i++] = '1';
+		result[i++] = 'x';
+	}
+	if (chlds & HFP_CHLD_2x) {
+		if (i > 0)
+			result[i++] = ',';
+		result[i++] = '2';
+		result[i++] = 'x';
+	}
+	result[i] = '\0';
+
+	hfp_gw_send_info(hfp, "+CHLD: (%s)", result);
+	hfp_gw_send_result(hfp, HFP_RESULT_OK);
+
+	return true;
+}
+
+static void chld_cmd(struct hfp_context *context,
+				enum hfp_gw_cmd_type type, void *user_data)
+{
+	struct hfp_gw *hfp = user_data;
+
+	DBG(hfp, "");
+
+	_chld_test_cmd(type, user_data);
+}
+
+static bool _cind_cmd(enum hfp_gw_cmd_type type, enum hfp_error *error,
+							void *user_data)
+{
+	struct hfp_gw *hfp = user_data;
+	bool service = false;
+	bool call = false;
+	uint8_t callsetup = 0;
+	uint8_t callheld = 0;
+	uint8_t signal = 0;
+	bool roam = false;
+
+	if (type != HFP_GW_CMD_TYPE_READ) {
+		hfp_gw_send_error(hfp, HFP_ERROR_OPERATION_NOT_ALLOWED);
+		if (error)
+			*error = HFP_ERROR_OPERATION_NOT_ALLOWED;
+		return false;
+	}
+
+	hfp->callbacks->get_indicators(&service, &call, &callsetup, &callheld,
+					&signal, &roam, hfp->callbacks_data);
+	if ((callsetup > 3) || (callheld > 2) || (signal > 5)) {
+		hfp_gw_send_error(hfp, HFP_ERROR_AG_FAILURE);
+		if (error)
+			*error = HFP_ERROR_AG_FAILURE;
+		return false;
+	}
+
+	hfp_gw_send_info(hfp, "+CIND: %u,%u,%u,%u,%u,%u", service, call,
+					callsetup, callheld, signal, roam);
+	hfp_gw_send_result(hfp, HFP_RESULT_OK);
+
+	return true;
+}
+
+static void cind_cmd(struct hfp_context *context,
+				enum hfp_gw_cmd_type type, void *user_data)
+{
+	struct hfp_gw *hfp = user_data;
+
+	DBG(hfp, "");
+
+	_cind_cmd(type, NULL, user_data);
+}
+
+static void clcc_cmd(struct hfp_context *context,
+				enum hfp_gw_cmd_type type, void *user_data)
+{
+	struct hfp_gw *hfp = user_data;
+	bool enabled = (hfp->features & HFP_HF_FEAT_ENHANCED_CALL_STATUS) &&
+			(hfp->gw_features & HFP_AG_FEAT_ENHANCED_CALL_STATUS);
+	struct hfp_gw_call **calls = NULL;
+	struct hfp_gw_call *call;
+	uint8_t count, i;
+
+	DBG(hfp, "");
+
+	if (type != HFP_GW_CMD_TYPE_COMMAND || !enabled) {
+		hfp_gw_send_error(hfp, HFP_ERROR_OPERATION_NOT_ALLOWED);
+		return;
+	}
+
+	count = hfp->callbacks->get_calls_status(hfp->callbacks_data, &calls);
+	for (i = 0; i < count; i++) {
+		call = calls[i];
+		if (strlen(call->number) > 0)
+			hfp_gw_send_info(hfp, "+CLCC: %u,%u,%u,%u,%u,\"%s\",%u",
+				call->index, call->direction, call->status,
+				call->mode, call->mpty, call->number,
+				call->type);
+		else
+			hfp_gw_send_info(hfp, "+CLCC: %u,%u,%u,%u,%u",
+				call->index, call->direction, call->status,
+				call->mode, call->mpty);
+	}
+
+	hfp_gw_send_result(hfp, HFP_RESULT_OK);
+}
+
+static void clip_cmd(struct hfp_context *context,
+				enum hfp_gw_cmd_type type, void *user_data)
+{
+	struct hfp_gw *hfp = user_data;
+
+	DBG(hfp, "");
+
+	if (type == HFP_GW_CMD_TYPE_SET) {
+		unsigned int values;
+
+		if (hfp_context_get_number(context, &values) &&
+				values <= 1) {
+			hfp->calling_line_id = !!values;
+			hfp_gw_send_result(hfp, HFP_RESULT_OK);
+			return;
+		}
+	}
+
+	hfp_gw_send_error(hfp, HFP_ERROR_OPERATION_NOT_ALLOWED);
+}
+
+static void cmee_cmd(struct hfp_context *context,
+				enum hfp_gw_cmd_type type, void *user_data)
+{
+	struct hfp_gw *hfp = user_data;
+
+	DBG(hfp, "");
+
+	if (type == HFP_GW_CMD_TYPE_SET) {
+		unsigned int values;
+
+		if (hfp_context_get_number(context, &values) &&
+				values <= 1) {
+			hfp->extended_errors = !!values;
+			hfp_gw_send_result(hfp, HFP_RESULT_OK);
+			return;
+		}
+	}
+
+	hfp_gw_send_error(hfp, HFP_ERROR_OPERATION_NOT_ALLOWED);
+}
+
+static bool _cmer_cmd(struct hfp_context *context, void *user_data)
+{
+	struct hfp_gw *hfp = user_data;
+	unsigned int values[4], i = 0;
+
+	while (hfp_context_has_next(context) && (i < 4)) {
+		if (!hfp_context_get_number(context, &values[i]))
+			return false;
+		i++;
+	}
+
+	if ((i < 4) || (values[0] != 3) || (values[1] != 0) ||
+			(values[2] != 0) || (values[3] > 1))
+		return false;
+
+	hfp->indicator_events = !!values[3];
+
+	return true;
+}
+
+static void cmer_cmd(struct hfp_context *context,
+				enum hfp_gw_cmd_type type, void *user_data)
+{
+	struct hfp_gw *hfp = user_data;
+
+	DBG(hfp, "");
+
+	if (type != HFP_GW_CMD_TYPE_SET || !_cmer_cmd(context, user_data)) {
+		hfp_gw_send_error(hfp, HFP_ERROR_OPERATION_NOT_ALLOWED);
+		return;
+	}
+
+	hfp_gw_send_result(hfp, HFP_RESULT_OK);
+}
+
+static void cops_cmd(struct hfp_context *context,
+				enum hfp_gw_cmd_type type, void *user_data)
+{
+	struct hfp_gw *hfp = user_data;
+	const char *name;
+
+	DBG(hfp, "");
+
+	if (type == HFP_GW_CMD_TYPE_SET) {
+		unsigned int values[2];
+
+		if (hfp_context_get_number(context, &values[0]) &&
+				hfp_context_get_number(context, &values[1]) &&
+				values[0] == 3 && values[1] == 0) {
+			hfp_gw_send_result(hfp, HFP_RESULT_OK);
+			return;
+		}
+	} else if (type == HFP_GW_CMD_TYPE_READ) {
+		if (!hfp->callbacks || !hfp->callbacks->get_operator_name) {
+			hfp_gw_send_error(hfp, HFP_ERROR_OPERATION_NOT_ALLOWED);
+			return;
+		}
+
+		name = hfp->callbacks->get_operator_name(hfp->callbacks_data);
+		if (!name) {
+			hfp_gw_send_error(hfp, HFP_ERROR_AG_FAILURE);
+			return;
+		}
+
+		hfp_gw_send_info(hfp, "+COPS: 0,0,\"%s\"", name);
+		hfp_gw_send_result(hfp, HFP_RESULT_OK);
+		return;
+	}
+
+	hfp_gw_send_error(hfp, HFP_ERROR_OPERATION_NOT_ALLOWED);
+}
+
+static void nrec_cmd(struct hfp_context *context,
+				enum hfp_gw_cmd_type type, void *user_data)
+{
+	struct hfp_gw *hfp = user_data;
+
+	DBG(hfp, "");
+
+	if (type == HFP_GW_CMD_TYPE_SET) {
+		unsigned int values;
+
+		if (hfp_context_get_number(context, &values) &&
+				values <= 1) {
+			hfp->nrec = !!values;
+			hfp_gw_send_result(hfp, HFP_RESULT_OK);
+			return;
+		}
+	}
+
+	hfp_gw_send_error(hfp, HFP_ERROR_OPERATION_NOT_ALLOWED);
+}
+
+static void slc_complete(struct hfp_gw *hfp)
+{
+	if (hfp->callbacks && hfp->callbacks->session_ready)
+		hfp->callbacks->session_ready(HFP_RESULT_OK, 0,
+							hfp->callbacks_data);
+
+	hfp_gw_register(hfp, ccwa_cmd, "+CCWA", hfp, NULL);
+	if ((hfp->features & HFP_HF_FEAT_3WAY) &&
+				(hfp->gw_features & HFP_AG_FEAT_3WAY))
+		hfp_gw_register(hfp, chld_cmd, "+CHLD", hfp, NULL);
+	hfp_gw_register(hfp, cind_cmd, "+CIND", hfp, NULL);
+	hfp_gw_register(hfp, clcc_cmd, "+CLCC", hfp, NULL);
+	hfp_gw_register(hfp, clip_cmd, "+CLIP", hfp, NULL);
+	hfp_gw_register(hfp, cmee_cmd, "+CMEE", hfp, NULL);
+	hfp_gw_register(hfp, cmer_cmd, "+CMER", hfp, NULL);
+	hfp_gw_register(hfp, cops_cmd, "+COPS", hfp, NULL);
+	hfp_gw_register(hfp, nrec_cmd, "+NREC", hfp, NULL);
+}
+
+static void slc_chld_read_cmd(struct hfp_context *context,
+				enum hfp_gw_cmd_type type, void *user_data)
+{
+	struct hfp_gw *hfp = user_data;
+
+	DBG(hfp, "");
+
+	hfp_gw_unregister(hfp, "+CHLD");
+
+	if (!_chld_test_cmd(type, user_data)) {
+		hfp->callbacks->session_ready(HFP_RESULT_ERROR,
+					HFP_ERROR_OPERATION_NOT_ALLOWED,
+					hfp->callbacks_data);
+		return;
+	}
+
+	slc_complete(hfp);
+}
+
+static void slc_cmer_cmd(struct hfp_context *context,
+				enum hfp_gw_cmd_type type, void *user_data)
+{
+	struct hfp_gw *hfp = user_data;
+
+	DBG(hfp, "");
+
+	hfp_gw_unregister(hfp, "+CMER");
+
+	if (type != HFP_GW_CMD_TYPE_SET || !_cmer_cmd(context, user_data)) {
+		hfp_gw_send_error(hfp, HFP_ERROR_OPERATION_NOT_ALLOWED);
+		hfp->callbacks->session_ready(HFP_RESULT_ERROR,
+					HFP_ERROR_OPERATION_NOT_ALLOWED,
+					hfp->callbacks_data);
+		return;
+	}
+
+	if ((hfp->features & HFP_HF_FEAT_3WAY) &&
+				(hfp->gw_features & HFP_AG_FEAT_3WAY)) {
+		hfp_gw_register(hfp, slc_chld_read_cmd, "+CHLD", hfp, NULL);
+		hfp_gw_send_result(hfp, HFP_RESULT_OK);
+		return;
+	}
+
+	hfp_gw_send_result(hfp, HFP_RESULT_OK);
+	slc_complete(hfp);
+}
+
+static void slc_cind_read_cmd(struct hfp_context *context,
+				enum hfp_gw_cmd_type type, void *user_data)
+{
+	struct hfp_gw *hfp = user_data;
+	enum hfp_error error;
+
+	DBG(hfp, "");
+
+	hfp_gw_unregister(hfp, "+CIND");
+	hfp_gw_register(hfp, slc_cmer_cmd, "+CMER", hfp, NULL);
+
+	if (!_cind_cmd(type, &error, user_data)) {
+		hfp->callbacks->session_ready(HFP_RESULT_ERROR,
+					error, hfp->callbacks_data);
+		return;
+	}
+}
+
+static void slc_cind_test_cmd(struct hfp_context *context,
+				enum hfp_gw_cmd_type type, void *user_data)
+{
+	struct hfp_gw *hfp = user_data;
+
+	DBG(hfp, "");
+
+	if (type != HFP_GW_CMD_TYPE_TEST) {
+		hfp_gw_send_error(hfp, HFP_ERROR_OPERATION_NOT_ALLOWED);
+		hfp->callbacks->session_ready(HFP_RESULT_ERROR,
+					HFP_ERROR_OPERATION_NOT_ALLOWED,
+					hfp->callbacks_data);
+		return;
+	}
+
+	hfp_gw_unregister(hfp, "+CIND");
+	hfp_gw_register(hfp, slc_cind_read_cmd, "+CIND", hfp, NULL);
+
+	hfp_gw_send_info(hfp, "+CIND: (\"service\",(0,1)),(\"call\",(0,1)),"
+				"(\"callsetup\",(0-3)),(\"callheld\",(0-2)),"
+				"(\"signal\",(0-5)),(\"roam\",(0,1))");
+	hfp_gw_send_result(hfp, HFP_RESULT_OK);
+}
+
+static void slc_brsf_cmd(struct hfp_context *context,
+				enum hfp_gw_cmd_type type, void *user_data)
+{
+	struct hfp_gw *hfp = user_data;
+	unsigned int feat;
+
+	DBG(hfp, "");
+
+	if (type != HFP_GW_CMD_TYPE_SET) {
+		hfp_gw_send_error(hfp, HFP_ERROR_OPERATION_NOT_ALLOWED);
+		hfp->callbacks->session_ready(HFP_RESULT_ERROR,
+					HFP_ERROR_OPERATION_NOT_ALLOWED,
+					hfp->callbacks_data);
+		return;
+	}
+
+	if (!hfp_context_get_number(context, &feat)) {
+		hfp_gw_send_error(hfp, HFP_ERROR_OPERATION_NOT_ALLOWED);
+		hfp->callbacks->session_ready(HFP_RESULT_ERROR,
+					HFP_ERROR_OPERATION_NOT_ALLOWED,
+					hfp->callbacks_data);
+		return;
+	}
+
+	hfp->features = feat;
+
+	hfp_gw_unregister(hfp, "+BRSF");
+	hfp_gw_register(hfp, slc_cind_test_cmd, "+CIND", hfp, NULL);
+
+	hfp_gw_send_info(hfp, "+BRSF: %u", hfp->gw_features);
+	hfp_gw_send_result(hfp, HFP_RESULT_OK);
+}
+
+bool hfp_gw_session_register(struct hfp_gw *hfp,
+				struct hfp_gw_callbacks *callbacks,
+				void *callbacks_data)
+{
+	if (!hfp)
+		return false;
+
+	if (!callbacks || !callbacks->get_features ||
+			!callbacks->session_ready ||
+			!callbacks->get_indicators)
+		return false;
+
+	hfp->callbacks = callbacks;
+	hfp->callbacks_data = callbacks_data;
+
+	hfp->gw_features = callbacks->get_features(callbacks_data);
+
+	if ((hfp->gw_features & HFP_AG_FEAT_3WAY) &&
+					!callbacks->get_supported_chld) {
+		DBG(hfp, "get_supported_chld callback is required when 3WAY"
+						" feature is supported");
+		return false;
+	}
+
+	if ((hfp->gw_features & HFP_AG_FEAT_ENHANCED_CALL_STATUS) &&
+					!callbacks->get_calls_status) {
+		DBG(hfp, "get_calls_status callback is required when"
+				" ENHANCED_CALL_STATUS feature is supported");
+		return false;
+	}
+
+	hfp_gw_register(hfp, slc_brsf_cmd, "+BRSF", hfp, NULL);
+
+	return true;
+}
+
 static void disconnect_watch_destroy(void *user_data)
 {
 	struct hfp_gw *hfp = user_data;
@@ -990,7 +1484,13 @@ bool hfp_gw_disconnect(struct hfp_gw *hfp)
 	if (!hfp)
 		return false;
 
-	return io_shutdown(hfp->io);
+	if (!io_shutdown(hfp->io))
+		return false;
+
+	/* The shutdown already closed the descriptor */
+	hfp->close_on_unref = false;
+
+	return true;
 }
 
 static bool match_handler_event_prefix(const void *a, const void *b)
