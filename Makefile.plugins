@@ -157,5 +157,9 @@ builtin_sources += profiles/audio/telephony.h \
 			profiles/audio/telephony.c \
 			profiles/audio/hfp-hf.c \
 			profiles/audio/hfp-hf.h
+endif
 
+if HFP_AG
+builtin_modules += hfpag
+builtin_sources += profiles/audio/hfp-ag.c
 endif

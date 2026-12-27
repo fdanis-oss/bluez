@@ -247,6 +247,13 @@ if test "${enable_hfp}" != "no"; then
 	AC_DEFINE(HAVE_HFP, 1, [Define to 1 if you have HFP support.])
 fi
 
+AC_ARG_ENABLE(hfp-ag, AS_HELP_STRING([--disable-hfp-ag],
+		[disable HFP AG support]), [enable_hfp_ag=${enableval}])
+AM_CONDITIONAL(HFP_AG, test "${enable_hfp_ag}" != "no")
+if test "${enable_hfp_ag}" != "no"; then
+	AC_DEFINE(HAVE_HFP_AG, 1, [Define to 1 if you have HFP AG support.])
+fi
+
 AC_ARG_ENABLE(tools, AS_HELP_STRING([--disable-tools],
 		[disable Bluetooth tools]), [enable_tools=${enableval}])
 AM_CONDITIONAL(TOOLS, test "${enable_tools}" != "no")
