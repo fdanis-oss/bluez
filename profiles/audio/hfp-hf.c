@@ -969,6 +969,7 @@ static int hfp_connect(struct btd_service *service)
 		BT_IO_OPT_INVALID);
 	if (dev->io == NULL) {
 		error("unable to start connection");
+		g_error_free(err);
 		return -EIO;
 	}
 
