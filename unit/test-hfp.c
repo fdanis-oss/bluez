@@ -8,6 +8,7 @@
  *
  */
 
+#include <fcntl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <stdint.h>
@@ -95,6 +96,19 @@ struct test_data {
 		data.test_handler = test_handler;			\
 	} while (0)
 
+#define define_ag_test(name, function, response_function, args...)	\
+	do {								\
+		const struct test_pdu pdus[] = {			\
+			args, { }					\
+		};							\
+		static struct test_data data;				\
+		data.test_name = g_strdup(name);			\
+		data.pdu_list = util_memdup(pdus, sizeof(pdus));	\
+		data.response_func = response_function;			\
+		tester_add(name, &data, NULL, function, NULL);		\
+		data.test_handler = test_ag_handler;			\
+	} while (0)
+
 #define define_hf_test(name, function, result_func, response_function,	\
 								args...)\
 	do {								\
@@ -133,6 +147,8 @@ static void test_free(gconstpointer user_data)
 
 static void destroy_context(struct context *context)
 {
+	g_idle_remove_by_data(context);
+
 	if (context->watch_id)
 		g_source_remove(context->watch_id);
 
@@ -196,6 +212,42 @@ static gboolean send_pdu(gpointer user_data)
 	pdu = &context->data->pdu_list[context->pdu_offset];
 	if (pdu->fragmented || (!pdu->valid && context->data->response_func))
 		g_idle_add(send_pdu, context);
+
+	return FALSE;
+}
+
+static gboolean test_ag_handler(GIOChannel *channel, GIOCondition cond,
+							gpointer user_data)
+{
+	struct context *context = user_data;
+	gchar buf[256];
+	gsize bytes_read;
+	GError *error = NULL;
+
+	if (cond & (G_IO_HUP | G_IO_ERR | G_IO_NVAL))
+		goto done;
+
+	g_io_channel_read_chars(channel, buf, 256, &bytes_read, &error);
+
+	g_assert(bytes_read >= 2);
+	g_assert(buf[0] == '\r' && buf[1] == '\n');
+	g_assert(buf[bytes_read - 2] == '\r' && buf[bytes_read - 1] == '\n');
+	buf[bytes_read - 2] = '\0';
+	if (g_str_equal(context->data->test_name,
+				"/hfp_ag/test_session_chld_unsupported") &&
+			context->pdu_offset == 5)
+		g_assert_cmpstr(buf + bytes_read - 7, ==, "ERROR");
+	else
+		g_assert_cmpstr(buf + bytes_read - 4, ==, "OK");
+
+	send_pdu(context);
+
+	return TRUE;
+
+done:
+	context->watch_id = 0;
+
+	context_quit(context);
 
 	return FALSE;
 }
@@ -493,6 +545,140 @@ static void check_string_3(struct hfp_context *result,
 
 	hfp_gw_send_result(context->hfp, HFP_RESULT_ERROR);
 }
+
+static uint32_t gw_get_features(void *user_data)
+{
+	struct context *context = user_data;
+	const char *test_name = context->data->test_name;
+	uint32_t features = HFP_AG_FEAT_ECNR | HFP_AG_FEAT_ESCO_S4_T2;
+
+	if (g_str_equal(test_name, "/hfp_ag/test_session_full"))
+		features |= HFP_AG_FEAT_3WAY | HFP_AG_FEAT_IN_BAND_RING_TONE |
+				HFP_AG_FEAT_REJECT_CALL |
+				HFP_AG_FEAT_ENHANCED_CALL_STATUS;
+
+	return features;
+}
+
+static void gw_session_ready_cb(enum hfp_result res, enum hfp_error cme_err,
+							void *user_data)
+{
+	struct context *context = user_data;
+
+	g_assert_cmpint(res, ==, HFP_RESULT_OK);
+	context->session.completed = true;
+
+	if (tester_use_debug())
+		tester_debug("GW session ready");
+}
+
+static void gw_get_indicators_cb(bool *service, bool *call,
+				uint8_t *callsetup, uint8_t *callheld,
+				uint8_t *signal, bool *roam, void *user_data)
+{
+	*service = true;
+	*call = false;
+	*callsetup = 0;
+	*callheld = 0;
+	*signal = 5;
+	*roam = false;
+
+	if (tester_use_debug())
+		tester_debug("GW get indicators");
+}
+
+static uint8_t gw_get_supported_chld(void *user_data)
+{
+	return HFP_CHLD_0 | HFP_CHLD_1 | HFP_CHLD_2;
+}
+
+static const char *gw_get_operator_name(void *user_data)
+{
+	return "Test Operator";
+}
+
+static uint8_t gw_get_calls_status(void *user_data, struct hfp_gw_call ***calls)
+{
+	return 0;
+}
+
+static struct hfp_gw_callbacks gw_session_callbacks = {
+	.get_features = gw_get_features,
+	.session_ready = gw_session_ready_cb,
+	.get_indicators = gw_get_indicators_cb,
+	.get_supported_chld = gw_get_supported_chld,
+	.get_operator_name = gw_get_operator_name,
+	.get_calls_status = gw_get_calls_status,
+};
+
+static struct hfp_gw_callbacks gw_session_callbacks_no_chld = {
+	.get_features = gw_get_features,
+	.session_ready = gw_session_ready_cb,
+	.get_indicators = gw_get_indicators_cb,
+};
+
+static void test_gw_session_done(enum hfp_result res, enum hfp_error cme_err,
+							void *user_data)
+{
+	struct context *context = user_data;
+
+	hfp_gw_disconnect(context->hfp);
+}
+
+static void test_gw_session(gconstpointer data)
+{
+	struct context *context = create_context(data);
+	const struct test_pdu *pdu;
+	ssize_t len;
+	bool ret;
+
+	context->hfp = hfp_gw_new(context->fd_client);
+	g_assert(context->hfp);
+
+	ret = hfp_gw_set_debug(context->hfp, print_debug, "hfp-ag:", NULL);
+	g_assert(ret);
+
+	ret = hfp_gw_set_close_on_unref(context->hfp, true);
+	g_assert(ret);
+
+	if (g_str_equal(context->data->test_name,
+				"/hfp_ag/test_session_chld_unsupported"))
+		ret = hfp_gw_session_register(context->hfp,
+					&gw_session_callbacks_no_chld, context);
+	else
+		ret = hfp_gw_session_register(context->hfp,
+					&gw_session_callbacks, context);
+	g_assert(ret);
+
+	pdu = &context->data->pdu_list[context->pdu_offset++];
+
+	len = write(context->fd_server, pdu->data, pdu->size);
+	g_assert_cmpint(len, ==, pdu->size);
+}
+
+#define MINIMAL_GW_SLC_SESSION() \
+	raw_pdu('A', 'T', '+', 'B', 'R', 'S', 'F', '=', '0', '\r'), \
+	raw_pdu('A', 'T', '+', 'C', 'I', 'N', 'D', '=', '?', '\r'), \
+	raw_pdu('A', 'T', '+', 'C', 'I', 'N', 'D', '?', '\r'), \
+	raw_pdu('A', 'T', '+', 'C', 'M', 'E', 'R', '=', \
+		'3', ',', '0', ',', '0', ',', '1', '\r')
+
+#define FULL_GW_SLC_SESSION() \
+	raw_pdu('A', 'T', '+', 'B', 'R', 'S', 'F', '=', \
+		'4', '0', '9', '5', '\r'), \
+	raw_pdu('A', 'T', '+', 'C', 'I', 'N', 'D', '=', '?', '\r'), \
+	raw_pdu('A', 'T', '+', 'C', 'I', 'N', 'D', '?', '\r'), \
+	raw_pdu('A', 'T', '+', 'C', 'M', 'E', 'R', '=', \
+		'3', ',', '0', ',', '0', ',', '1', '\r'), \
+	raw_pdu('A', 'T', '+', 'C', 'H', 'L', 'D', '=', '?', '\r'), \
+	raw_pdu('A', 'T', '+', 'C', 'O', 'P', 'S', '=', \
+		'3', ',', '0', '\r'), \
+	raw_pdu('A', 'T', '+', 'C', 'O', 'P', 'S', '?', '\r'), \
+	raw_pdu('A', 'T', '+', 'C', 'L', 'I', 'P', '=', '1', '\r'), \
+	raw_pdu('A', 'T', '+', 'C', 'C', 'W', 'A', '=', '1', '\r'), \
+	raw_pdu('A', 'T', '+', 'C', 'M', 'E', 'E', '=', '1', '\r'), \
+	raw_pdu('A', 'T', '+', 'N', 'R', 'E', 'C', '=', '0', '\r'), \
+	raw_pdu('A', 'T', '+', 'C', 'L', 'C', 'C', '\r')
 
 static void test_hf_init(gconstpointer data)
 {
@@ -1357,6 +1543,32 @@ static void test_hf_session(gconstpointer data)
 	g_assert(ret);
 }
 
+/* Disconnecting closes the descriptor, which must not be closed again on
+ * unref as the number may already belong to someone else.
+ */
+static void test_gw_disconnect_close(gconstpointer data)
+{
+	int sv[2], fd;
+	struct hfp_gw *gw;
+
+	g_assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0,
+								sv) == 0);
+
+	gw = hfp_gw_new(sv[0]);
+	g_assert(gw);
+	hfp_gw_set_close_on_unref(gw, true);
+	g_assert(hfp_gw_disconnect(gw));
+
+	fd = dup(sv[1]);
+	g_assert(fd == sv[0]);
+	hfp_gw_unref(gw);
+	g_assert(fcntl(fd, F_GETFD) >= 0);
+	close(fd);
+	close(sv[1]);
+
+	tester_test_passed();
+}
+
 int main(int argc, char *argv[])
 {
 	tester_init(&argc, &argv);
@@ -1431,6 +1643,27 @@ int main(int argc, char *argv[])
 	define_test("/hfp/test_empty", test_send_and_close, NULL,
 			raw_pdu('\r'),
 			data_end());
+
+	define_ag_test("/hfp_ag/test_session_minimal", test_gw_session,
+			test_gw_session_done,
+			MINIMAL_GW_SLC_SESSION(),
+			data_end());
+
+	define_ag_test("/hfp_ag/test_session_full", test_gw_session,
+			test_gw_session_done,
+			FULL_GW_SLC_SESSION(),
+			data_end());
+
+	define_ag_test("/hfp_ag/test_session_chld_unsupported",
+			test_gw_session, test_gw_session_done,
+			MINIMAL_GW_SLC_SESSION(),
+			raw_pdu('A', 'T', '+', 'C', 'H', 'L', 'D', '=', '?',
+				'\r'),
+			data_end());
+
+	define_ag_test("/hfp_ag/test_disconnect_close",
+			test_gw_disconnect_close, NULL, data_end());
+
 	define_hf_test("/hfp_hf/test_init", test_hf_init, NULL, NULL,
 			data_end());
 	define_hf_test("/hfp_hf/test_send_command_1", test_hf_send_command,
