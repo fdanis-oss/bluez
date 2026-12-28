@@ -98,6 +98,7 @@ struct hfp_device {
 	DBusMessage		*dial_msg;
 	hfp_hf_sco_closed_cb	sco_closed_cb;
 	void			*sco_closed_data;
+	bool			removed;
 };
 
 struct hfp_server {
@@ -290,6 +291,14 @@ static void device_destroy(struct hfp_device *dev)
 	if (dev->hf) {
 		hfp_hf_unref(dev->hf);
 		dev->hf = NULL;
+	} else if (dev->io) {
+		/*
+		 * No hf yet: force-close the pending connection so a
+		 * queued BTIO watch fails instead of completing a stale
+		 * attempt once dev->io is cleared below (see
+		 * connect_watch_cb()).
+		 */
+		g_io_channel_shutdown(dev->io, TRUE, NULL);
 	}
 
 	if (dev->sco_io) {
@@ -655,6 +664,38 @@ failed:
 	device_destroy(dev);
 }
 
+/*
+ * BTIO may still dispatch a watch for an outgoing connection already
+ * cancelled via device_destroy(), e.g. if its fd got reused by an
+ * unrelated connection before the stale watch fired. Ignore dispatches
+ * for a channel that no longer matches the one being waited on.
+ */
+static void connect_watch_cb(GIOChannel *chan, GError *err, gpointer user_data)
+{
+	struct hfp_device *dev = user_data;
+
+	if (chan != dev->io)
+		return;
+
+	connect_cb(chan, err, dev);
+}
+
+/*
+ * Destroy notify for bt_io_connect(), invoked by BTIO exactly once
+ * when the connect watch is torn down (success, failure, or
+ * cancellation), always after any last dispatch to connect_watch_cb().
+ * hfp_remove() defers freeing dev to here when a connection attempt
+ * is still pending, since the watch keeps using dev as its callback
+ * data until then.
+ */
+static void connect_destroy_cb(gpointer user_data)
+{
+	struct hfp_device *dev = user_data;
+
+	if (dev->removed)
+		g_free(dev);
+}
+
 static void cmd_complete(enum hfp_result res, enum hfp_error cme_err,
 							void *user_data)
 {
@@ -960,8 +1001,8 @@ static int hfp_connect(struct btd_service *service)
 
 	src = telephony_get_src(dev->telephony);
 	dst = telephony_get_dst(dev->telephony);
-	dev->io = bt_io_connect(connect_cb, dev,
-		NULL, &err,
+	dev->io = bt_io_connect(connect_watch_cb, dev,
+		connect_destroy_cb, &err,
 		BT_IO_OPT_SOURCE_BDADDR, &src,
 		BT_IO_OPT_DEST_BDADDR, &dst,
 		BT_IO_OPT_SEC_LEVEL, BT_IO_SEC_MEDIUM,
@@ -1018,13 +1059,24 @@ static void hfp_remove(struct btd_service *service)
 	struct btd_device *device = btd_service_get_device(service);
 	const char *path = device_get_path(device);
 	struct hfp_device *dev;
+	bool pending;
 
 	DBG("%s", path);
 
 	dev = btd_service_get_user_data(service);
+	pending = dev->io && !dev->hf;
 
+	device_destroy(dev);
 	telephony_free(dev->telephony);
-	g_free(dev);
+
+	if (pending) {
+		/* connect_destroy_cb() will free dev once BTIO tears
+		 * down the still-pending connect watch.
+		 */
+		dev->removed = true;
+	} else {
+		g_free(dev);
+	}
 }
 
 static sdp_record_t *hfp_record(void)
