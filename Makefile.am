@@ -504,6 +504,7 @@ EXTRA_DIST += doc/assigned-numbers.rst doc/supported-features.txt \
 				doc/functional-bap.rst \
 				doc/functional-bearer.rst \
 				doc/functional-gap.rst \
+				doc/functional-hfp.rst \
 				doc/functional-hog.rst \
 				doc/functional-mpris-proxy.rst \
 				doc/functional-obex.rst \
