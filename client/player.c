@@ -1375,6 +1375,18 @@ static const struct capabilities {
 	CODEC_CAPABILITIES("hfp_ag/msbc", HFP_AG_UUID, 2,
 				UTIL_IOV_INIT(),
 				UTIL_IOV_INIT()),
+
+	/* HF SCO CVSD, registered on the AG side:
+	 */
+	CODEC_CAPABILITIES("hfp_hf/cvsd", HFP_HS_UUID, 1,
+				UTIL_IOV_INIT(),
+				UTIL_IOV_INIT()),
+
+	/* HF SCO mSBC, registered on the AG side:
+	 */
+	CODEC_CAPABILITIES("hfp_hf/msbc", HFP_HS_UUID, 2,
+				UTIL_IOV_INIT(),
+				UTIL_IOV_INIT()),
 };
 
 struct codec_preset {
@@ -3520,10 +3532,12 @@ static void endpoint_locations(const char *input, void *user_data)
 				endpoint_supported_context, ep);
 }
 
-static bool endpoint_is_a2dp(struct endpoint *ep)
+static bool endpoint_is_bredr(struct endpoint *ep)
 {
 	return !strcasecmp(ep->uuid, A2DP_SOURCE_UUID) ||
-			!strcasecmp(ep->uuid, A2DP_SINK_UUID);
+			!strcasecmp(ep->uuid, A2DP_SINK_UUID) ||
+			!strcasecmp(ep->uuid, HFP_HS_UUID) ||
+			!strcasecmp(ep->uuid, HFP_AG_UUID);
 }
 
 static void endpoint_max_transports(const char *input, void *user_data)
@@ -3546,7 +3560,7 @@ static void endpoint_max_transports(const char *input, void *user_data)
 	}
 
 	/* Locations, contexts and ISO settings only apply to LE Audio */
-	if (endpoint_is_a2dp(ep)) {
+	if (endpoint_is_bredr(ep)) {
 		endpoint_register(ep);
 		return;
 	}
@@ -3863,7 +3877,11 @@ static void endpoint_config(const char *input, void *user_data)
 
 	data = str2bytearray((char *) input, &len);
 
-	util_iov_append(cfg->caps, data, len);
+	if (!cfg->caps)
+		cfg->caps = g_new0(struct iovec, 1);
+
+	if (data)
+		util_iov_append(cfg->caps, data, len);
 	free(data);
 
 	endpoint_set_config(cfg);
@@ -4723,7 +4741,7 @@ static void endpoint_init_defaults(struct endpoint *ep)
 	ep->max_transports = UINT8_MAX;
 	ep->auto_accept = true;
 
-	if (endpoint_is_a2dp(ep))
+	if (endpoint_is_bredr(ep))
 		return;
 
 	ep->iso_group = BT_ISO_QOS_GROUP_UNSET;
