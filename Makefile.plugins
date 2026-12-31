@@ -155,11 +155,14 @@ if HFP
 builtin_modules += hfp
 builtin_sources += profiles/audio/telephony.h \
 			profiles/audio/telephony.c \
-			profiles/audio/hfp-hf.c \
-			profiles/audio/hfp-hf.h
+			profiles/audio/hfp-hf.c
 endif
 
 if HFP_AG
 builtin_modules += hfpag
 builtin_sources += profiles/audio/hfp-ag.c
+endif
+
+if HFP_SCO
+builtin_sources += profiles/audio/hfp-sco.h profiles/audio/hfp-sco.c
 endif

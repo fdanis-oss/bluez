@@ -66,8 +66,8 @@
 #ifdef HAVE_A2DP
 #include "a2dp.h"
 #endif
-#ifdef HAVE_HFP
-#include "hfp-hf.h"
+#ifdef HAVE_HFP_SCO
+#include "hfp-sco.h"
 #endif
 
 #define MEDIA_INTERFACE "org.bluez.Media1"
@@ -122,7 +122,7 @@ struct media_endpoint {
 #endif
 	struct bt_bap_pac	*pac;
 	struct bt_asha_device	*asha;
-#ifdef HAVE_HFP
+#ifdef HAVE_HFP_SCO
 	bool			sco;
 #endif
 	char			*sender;	/* Endpoint DBus bus id */
@@ -240,9 +240,9 @@ static void media_endpoint_destroy(struct media_endpoint *endpoint)
 		endpoint->pac = NULL;
 	}
 
-#ifdef HAVE_HFP
+#ifdef HAVE_HFP_SCO
 	if (endpoint->sco) {
-		hfp_hf_sco_remove(endpoint->adapter->btd_adapter, endpoint);
+		hfp_sco_remove(endpoint->adapter->btd_adapter, endpoint);
 		endpoint->sco = false;
 	}
 #endif
@@ -1461,15 +1461,12 @@ static bool endpoint_init_asha(struct media_endpoint *endpoint,
 	return true;
 }
 
-#ifdef HAVE_HFP
-gboolean hfp_hf_set_configuration(struct media_endpoint *endpoint,
+#ifdef HAVE_HFP_SCO
+gboolean hfp_sco_set_configuration(struct media_endpoint *endpoint,
 					const char *ep_path,
-					media_endpoint_cb_t cb,
-					void *user_data,
-					GDestroyNotify destroy)
+					struct hfp_sco *sco)
 {
-	struct hfp_device *hfp_dev = user_data;
-	struct btd_device *device = hfp_hf_get_device(hfp_dev);
+	struct btd_device *device = hfp_sco_get_device(sco);
 	DBusConnection *conn = btd_get_dbus_connection();
 	DBusMessage *msg;
 	DBusMessageIter iter;
@@ -1487,7 +1484,7 @@ gboolean hfp_hf_set_configuration(struct media_endpoint *endpoint,
 	transport = find_device_transport(endpoint, device);
 	if (transport == NULL) {
 		transport = media_transport_create(device, ep_path, NULL, 0,
-							endpoint, hfp_dev);
+							endpoint, sco);
 		if (transport == NULL)
 			return FALSE;
 
@@ -1503,10 +1500,10 @@ gboolean hfp_hf_set_configuration(struct media_endpoint *endpoint,
 	g_dbus_get_properties(conn, path, "org.bluez.MediaTransport1", &iter);
 
 	return media_endpoint_async_call(msg, endpoint, transport,
-						cb, user_data, destroy, -1);
+						NULL, NULL, NULL, -1);
 }
 
-void hfp_hf_clear_configuration(struct media_endpoint *endpoint,
+void hfp_sco_clear_configuration(struct media_endpoint *endpoint,
 					struct btd_device *device)
 {
 	struct media_transport *transport;
@@ -1532,7 +1529,7 @@ static bool endpoint_init_sco(struct media_endpoint *endpoint,
 
 	endpoint->sco = true;
 
-	return hfp_hf_sco_listen(endpoint->adapter->btd_adapter, endpoint);
+	return hfp_sco_listen(endpoint->adapter->btd_adapter, endpoint);
 }
 #endif
 
@@ -1665,7 +1662,7 @@ static bool experimental_asha_supported(struct btd_adapter *adapter)
 	return g_dbus_get_flags() & G_DBUS_FLAG_ENABLE_EXPERIMENTAL;
 }
 
-#ifdef HAVE_HFP
+#ifdef HAVE_HFP_SCO
 static bool experimental_sco_supported(struct btd_adapter *adapter)
 {
 	return g_dbus_get_flags() & G_DBUS_FLAG_ENABLE_EXPERIMENTAL;

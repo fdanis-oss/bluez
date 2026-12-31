@@ -84,10 +84,10 @@ unsigned int local_player_register_watch(local_player_added_t cb,
 							void *user_data);
 void local_player_unregister_watch(unsigned int id);
 
-gboolean hfp_hf_set_configuration(struct media_endpoint *endpoint,
+struct hfp_sco;
+
+gboolean hfp_sco_set_configuration(struct media_endpoint *endpoint,
 					const char *ep_path,
-					media_endpoint_cb_t cb,
-					void *user_data,
-					GDestroyNotify destroy);
-void hfp_hf_clear_configuration(struct media_endpoint *endpoint,
+					struct hfp_sco *sco);
+void hfp_sco_clear_configuration(struct media_endpoint *endpoint,
 					struct btd_device *device);

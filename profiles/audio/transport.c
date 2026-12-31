@@ -53,8 +53,8 @@
 #include "asha.h"
 #endif
 
-#ifdef HAVE_HFP
-#include "hfp-hf.h"
+#ifdef HAVE_HFP_SCO
+#include "hfp-sco.h"
 #endif
 
 #include "media.h"
@@ -1836,7 +1836,7 @@ static const GDBusPropertyTable transport_asha_properties[] = {
 };
 #endif /* HAVE_ASHA */
 
-#ifdef HAVE_HFP
+#ifdef HAVE_HFP_SCO
 static const GDBusPropertyTable transport_hfp_properties[] = {
 	{ "Device", "o", get_device },
 	{ "Endpoint", "o", get_endpoint, NULL, endpoint_exists },
@@ -1845,7 +1845,7 @@ static const GDBusPropertyTable transport_hfp_properties[] = {
 	{ "State", "s", get_state },
 	{ }
 };
-#endif /* HAVE_HFP */
+#endif /* HAVE_HFP_SCO */
 
 #ifdef HAVE_A2DP
 static void transport_a2dp_destroy(void *data)
@@ -2843,9 +2843,8 @@ static void *transport_asha_init(struct media_transport *transport, void *data)
 }
 #endif /* HAVE_ASHA */
 
-#ifdef HAVE_HFP
-static void hfp_transport_sco_closed(struct hfp_device *hfp_dev,
-							void *user_data)
+#ifdef HAVE_HFP_SCO
+static void hfp_transport_sco_closed(struct hfp_sco *sco, void *user_data)
 {
 	struct media_transport *transport = user_data;
 
@@ -2863,22 +2862,22 @@ static void hfp_transport_sco_closed(struct hfp_device *hfp_dev,
 
 static void *transport_hfp_init(struct media_transport *transport, void *data)
 {
-	/* We just store the struct hfp_device on the transport */
-	hfp_hf_set_sco_closed_cb(data, hfp_transport_sco_closed, transport);
+	/* We just store the struct hfp_sco on the transport */
+	hfp_sco_set_closed_cb(data, hfp_transport_sco_closed, transport);
 
 	return data;
 }
 
 static void transport_hfp_destroy(void *data)
 {
-	hfp_hf_set_sco_closed_cb(data, NULL, NULL);
+	hfp_sco_set_closed_cb(data, NULL, NULL);
 }
 
 static void hfp_transport_resume_cb(int status, void *user_data)
 {
 	struct media_owner *owner = user_data;
 	struct media_transport *transport = owner->transport;
-	struct hfp_device *hfp_dev = transport->data;
+	struct hfp_sco *sco;
 	int fd;
 	uint16_t imtu, omtu;
 	gboolean ret;
@@ -2890,9 +2889,17 @@ static void hfp_transport_resume_cb(int status, void *user_data)
 		return;
 	}
 
-	fd = hfp_hf_device_get_fd(hfp_dev);
-	imtu = hfp_hf_device_get_imtu(hfp_dev);
-	omtu = hfp_hf_device_get_omtu(hfp_dev);
+	if (status) {
+		if (owner->pending)
+			owner->pending->id = 0;
+		media_transport_remove_owner(transport);
+		return;
+	}
+
+	sco = transport->data;
+	fd = hfp_sco_get_fd(sco);
+	imtu = hfp_sco_get_imtu(sco);
+	omtu = hfp_sco_get_omtu(sco);
 
 	media_transport_set_fd(transport, fd, imtu, omtu);
 
@@ -2916,10 +2923,9 @@ static void hfp_transport_resume_cb(int status, void *user_data)
 static guint transport_hfp_resume(struct media_transport *transport,
 						struct media_owner *owner)
 {
-	struct hfp_device *hfp_dev = transport->data;
+	struct hfp_sco *sco = transport->data;
 
-	return hfp_hf_sco_start(hfp_dev, hfp_transport_resume_cb, owner,
-								transport);
+	return hfp_sco_start(sco, hfp_transport_resume_cb, owner, transport);
 }
 
 static gboolean hfp_transport_suspend_cb(void *user_data)
@@ -2941,15 +2947,15 @@ static gboolean hfp_transport_suspend_cb(void *user_data)
 static guint transport_hfp_suspend(struct media_transport *transport,
 						struct media_owner *owner)
 {
-	struct hfp_device *hfp_dev = transport->data;
+	struct hfp_sco *sco = transport->data;
 	guint ret = 0;
 
-	hfp_hf_sco_stop(hfp_dev);
+	hfp_sco_stop(sco);
 
 	if (owner) {
 		/* Return the g_idle_add() source id here, not
-		 * hfp_hf_sco_stop()'s return value (dev->resume_id). The
-		 * latter is unrelated and is 0 whenever dev->sco_io is
+		 * hfp_sco_stop()'s return value (sco->resume_id). The
+		 * latter is unrelated and is 0 whenever sco->io is
 		 * already NULL, e.g. right after the peer has hung up SCO.
 		 * release() below treats a 0 id as "no pending async
 		 * operation" and immediately, synchronously frees owner via
@@ -2969,33 +2975,33 @@ static guint transport_hfp_suspend(struct media_transport *transport,
 
 static void transport_hfp_cancel(struct media_transport *transport, guint id)
 {
-	struct hfp_device *hfp_dev = transport->data;
+	struct hfp_sco *sco = transport->data;
 
 	/*
-	 * id can be either a dev->resume_id handed out by hfp_hf_sco_start()
+	 * id can be either a sco->resume_id handed out by hfp_sco_start()
 	 * for a still-pending resume, or the g_idle_add() source id returned
 	 * by transport_hfp_suspend() for its still-pending
-	 * hfp_transport_suspend_cb() callback. Since dev->resume_id is
+	 * hfp_transport_suspend_cb() callback. Since sco->resume_id is
 	 * shared by every codec transport of this device, it can collide
 	 * numerically with an unrelated sibling transport's suspend id;
-	 * hfp_hf_sco_cancel() also checks that the resume_token matches
-	 * this transport (the token hfp_hf_sco_start() was given when the
+	 * hfp_sco_cancel() also checks that the resume_token matches
+	 * this transport (the token hfp_sco_start() was given when the
 	 * pending resume was started) before treating it as a match. transport
 	 * is always the transport whose owner is being cancelled (passed
 	 * down fresh from media_owner_remove()'s owner->transport), unlike
 	 * transport->owner, which may already have been cleared by the time
 	 * this runs (e.g. via media_transport_remove_owner()). Try the
-	 * resume case first; hfp_hf_sco_cancel() only detaches the callback
+	 * resume case first; hfp_sco_cancel() only detaches the callback
 	 * (the id space isn't a GLib source id, and the in-flight SCO
 	 * connect/codec negotiation cannot be aborted), so the owner can be
 	 * freed safely afterwards. Otherwise fall back to cancelling the
 	 * suspend idle source, so it never fires with a dangling owner
 	 * pointer if owner is torn down through another path first.
 	 */
-	if (!hfp_hf_sco_cancel(hfp_dev, id, transport))
+	if (!hfp_sco_cancel(sco, id, transport))
 		g_source_remove(id);
 }
-#endif /* HAVE_HFP */
+#endif /* HAVE_HFP_SCO */
 
 #define TRANSPORT_OPS(_uuid, _props, _set_owner, _remove_owner, _init, \
 		      _resume, _suspend, _cancel, _set_state, _get_stream, \

@@ -44,7 +44,7 @@
 #include "src/shared/hfp.h"
 #include "src/shared/queue.h"
 
-#include "hfp-hf.h"
+#include "hfp-sco.h"
 #include "media.h"
 #include "telephony.h"
 
@@ -72,41 +72,21 @@
 #define URI	"tel"
 #define URI_PREFIX	URI ":"
 
-struct connect_data {
-	struct hfp_device *dev;
-	void (*cb)(int status, void *data);
-	void *cb_user_data;
-	const void *resume_token;
-	GIOChannel *io;
-	guint source_id;
-	unsigned int ref_count;
-	bool completed;
-};
-
 struct hfp_device {
 	struct telephony	*telephony;
 	uint16_t		version;
 	GIOChannel		*io;
-	GIOChannel		*sco_io;
-	uint16_t		imtu;
-	uint16_t		omtu;
 	struct hfp_hf		*hf;
 	struct queue		*calls;
-	uint8_t			codec;
-	unsigned int		resume_id;
-	struct connect_data	*pending_connect;
+	struct hfp_sco		sco;
 	DBusMessage		*dial_msg;
-	hfp_hf_sco_closed_cb	sco_closed_cb;
-	void			*sco_closed_data;
 	bool			removed;
 };
 
 struct hfp_server {
 	struct btd_adapter	*adapter;
 	GIOChannel		*io;
-	GIOChannel		*sco_io;
 	uint32_t		record_id;
-	GSList			*endpoints;
 };
 
 static GSList *servers;
@@ -114,22 +94,6 @@ static GSList *servers;
 static void hfp_hf_debug(const char *str, void *user_data)
 {
 	DBG_IDX(0xffff, "%s", str);
-}
-
-static char *make_endpoint_path(struct telephony *telephony, uint8_t codec)
-{
-	char *path;
-	int err;
-
-	err = asprintf(&path, "%s/sep%u", telephony_get_path(telephony),
-								codec);
-	if (err < 0) {
-		error("Could not allocate path for remote %s",
-			device_get_path(telephony_get_device(telephony)));
-		return NULL;
-	}
-
-	return path;
 }
 
 static struct hfp_server *find_server(GSList *list, struct btd_adapter *a)
@@ -142,36 +106,6 @@ static struct hfp_server *find_server(GSList *list, struct btd_adapter *a)
 	}
 
 	return NULL;
-}
-
-static struct media_endpoint *find_server_endpoint(struct hfp_server *server,
-							uint8_t codec)
-{
-	GSList *l;
-
-	if (!server)
-		return NULL;
-
-	for (l = server->endpoints; l; l = l->next) {
-		if (media_endpoint_get_codec(l->data) == codec)
-			return l->data;
-	}
-
-	return NULL;
-}
-
-static void unregister_endpoint(gpointer data, gpointer user_data)
-{
-	struct media_endpoint *ep = data;
-	struct telephony *telephony = user_data;
-	char *path;
-
-	path = make_endpoint_path(telephony, media_endpoint_get_codec(ep));
-	if (path) {
-		g_dbus_unregister_interface(btd_get_dbus_connection(),
-				path, MEDIA_ENDPOINT_INTERFACE);
-		free(path);
-	}
 }
 
 static enum call_state hfp_call_status_to_call_state(
@@ -201,44 +135,6 @@ static bool call_id_cmp(const void *data, const void *match_data)
 	return call->idx == id;
 }
 
-static struct connect_data *connect_data_ref(struct connect_data *connect_data)
-{
-	connect_data->ref_count++;
-
-	return connect_data;
-}
-
-static void connect_data_unref(gpointer data)
-{
-	struct connect_data *connect_data = data;
-
-	if (--connect_data->ref_count)
-		return;
-
-	g_free(connect_data);
-}
-
-static void sco_connect_complete(struct connect_data *connect_data, int status)
-{
-	if (!connect_data || connect_data->completed)
-		return;
-
-	connect_data->completed = true;
-
-	if (connect_data->dev->pending_connect == connect_data)
-		connect_data->dev->pending_connect = NULL;
-
-	if (connect_data->io) {
-		g_io_channel_unref(connect_data->io);
-		connect_data->io = NULL;
-	}
-
-	if (connect_data->cb)
-		connect_data->cb(status, connect_data->cb_user_data);
-
-	connect_data_unref(connect_data);
-}
-
 static void dial_complete(enum hfp_result res, enum hfp_error cme_err,
 							void *user_data)
 {
@@ -264,8 +160,6 @@ static void dial_complete(enum hfp_result res, enum hfp_error cme_err,
 
 static void device_destroy(struct hfp_device *dev)
 {
-	struct hfp_server *server;
-
 	DBG("%s", telephony_get_path(dev->telephony));
 
 	telephony_set_state(dev->telephony, DISCONNECTING);
@@ -274,19 +168,7 @@ static void device_destroy(struct hfp_device *dev)
 		dial_complete(HFP_RESULT_ERROR,
 				HFP_ERROR_NO_CONNECTION_TO_PHONE, dev);
 
-	if (dev->pending_connect) {
-		struct connect_data *connect_data = dev->pending_connect;
-
-		if (connect_data->source_id) {
-			g_source_remove(connect_data->source_id);
-			connect_data->source_id = 0;
-		}
-
-		if (connect_data->io)
-			g_io_channel_shutdown(connect_data->io, TRUE, NULL);
-
-		sco_connect_complete(connect_data, -ENOTCONN);
-	}
+	hfp_sco_cleanup(&dev->sco);
 
 	if (dev->hf) {
 		hfp_hf_unref(dev->hf);
@@ -301,32 +183,9 @@ static void device_destroy(struct hfp_device *dev)
 		g_io_channel_shutdown(dev->io, TRUE, NULL);
 	}
 
-	if (dev->sco_io) {
-		g_io_channel_unref(dev->sco_io);
-		dev->sco_io = NULL;
-	}
-
 	if (dev->io) {
 		g_io_channel_unref(dev->io);
 		dev->io = NULL;
-	}
-
-	server = find_server(servers,
-		device_get_adapter(telephony_get_device(dev->telephony)));
-	if (server) {
-		struct media_endpoint *ep;
-
-		/* Destroy the MediaTransport1 created for this device's SCO
-		 * audio, if any, so it does not linger after the device is
-		 * gone.
-		 */
-		ep = find_server_endpoint(server, dev->codec);
-		if (ep)
-			hfp_hf_clear_configuration(ep,
-					telephony_get_device(dev->telephony));
-
-		g_slist_foreach(server->endpoints, unregister_endpoint,
-					dev->telephony);
 	}
 
 	telephony_unregister_interface(dev->telephony);
@@ -477,60 +336,15 @@ static uint8_t hfp_hf_get_codecs(uint8_t *codecs, uint8_t max_codecs,
 							void *user_data)
 {
 	struct hfp_device *dev = user_data;
-	struct btd_adapter *adapter;
-	struct hfp_server *server;
-	GSList *l;
-	uint8_t i = 0;
 
-	adapter = device_get_adapter(telephony_get_device(dev->telephony));
-	server = find_server(servers, adapter);
-
-	for (l = server->endpoints; l; l = l->next) {
-		codecs[i++] = media_endpoint_get_codec(l->data);
-		if (i >= max_codecs)
-			break;
-	}
-
-	return i;
+	return hfp_sco_get_codecs(&dev->sco, codecs, max_codecs);
 }
 
 static bool hfp_hf_select_codec(uint8_t codec, void *user_data)
 {
 	struct hfp_device *dev = user_data;
-	struct btd_adapter *adapter;
-	struct hfp_server *server;
-	struct media_endpoint *ep;
 
-	DBG("Selecting codec: %u", codec);
-	adapter = device_get_adapter(telephony_get_device(dev->telephony));
-	server = find_server(servers, adapter);
-	if (!server) {
-		error("No server found for adapter");
-		return false;
-	}
-
-	ep = find_server_endpoint(server, codec);
-	if (!ep) {
-		DBG("Unsupported codec: %u", codec);
-		return false;
-	}
-
-	if (dev->codec != codec) {
-		/* A device only ever has one SCO connection at a time, so
-		 * the previous codec's transport, if any, is no longer
-		 * valid.
-		 */
-		struct media_endpoint *prev;
-
-		prev = find_server_endpoint(server, dev->codec);
-		if (prev)
-			hfp_hf_clear_configuration(prev,
-					telephony_get_device(dev->telephony));
-	}
-
-	dev->codec = codec;
-
-	return true;
+	return hfp_sco_set_codec(&dev->sco, codec);
 }
 
 static struct hfp_hf_callbacks hf_session_callbacks = {
@@ -558,68 +372,10 @@ static void hfp_disconnect_watch(void *user_data)
 	device_destroy(user_data);
 }
 
-static gboolean get_uuid(const GDBusPropertyTable *property,
-					DBusMessageIter *iter, void *data)
-{
-	const char *uuid;
-
-	uuid = HFP_HS_UUID;
-
-	dbus_message_iter_append_basic(iter, DBUS_TYPE_STRING, &uuid);
-
-	return TRUE;
-}
-
-static gboolean get_device(const GDBusPropertyTable *property,
-					DBusMessageIter *iter, void *data)
-{
-	struct hfp_device *dev = data;
-	const char *path;
-
-	path = device_get_path(telephony_get_device(dev->telephony));
-
-	dbus_message_iter_append_basic(iter, DBUS_TYPE_OBJECT_PATH, &path);
-
-	return TRUE;
-}
-
-static const GDBusMethodTable hfp_hf_ep_methods[] = {
-	{ },
-};
-
-static const GDBusPropertyTable hfp_hf_ep_properties[] = {
-	{ "UUID", "s", get_uuid, NULL, NULL,
-					G_DBUS_PROPERTY_FLAG_EXPERIMENTAL },
-	{ "Device", "o", get_device, NULL, NULL,
-					G_DBUS_PROPERTY_FLAG_EXPERIMENTAL },
-	{ }
-};
-
-static void register_endpoint(gpointer data, gpointer user_data)
-{
-	struct media_endpoint *ep = data;
-	struct hfp_device *dev = user_data;
-	char *path = NULL;
-
-	path = make_endpoint_path(dev->telephony,
-					media_endpoint_get_codec(ep));
-	if (path) {
-		if (g_dbus_register_interface(btd_get_dbus_connection(),
-					path, MEDIA_ENDPOINT_INTERFACE,
-					hfp_hf_ep_methods, NULL,
-					hfp_hf_ep_properties,
-					dev, NULL) == FALSE) {
-			error("Could not register remote ep %s", path);
-		}
-		free(path);
-	}
-}
-
 static void connect_cb(GIOChannel *chan, GError *err, gpointer user_data)
 {
 	struct hfp_device *dev = user_data;
 	struct btd_service *service = telephony_get_service(dev->telephony);
-	struct hfp_server *server;
 
 	DBG("");
 
@@ -653,9 +409,7 @@ static void connect_cb(GIOChannel *chan, GError *err, gpointer user_data)
 	telephony_set_state(dev->telephony, SESSION_CONNECTING);
 	btd_service_connecting_complete(service, 0);
 
-	server = find_server(servers,
-		device_get_adapter(telephony_get_device(dev->telephony)));
-	g_slist_foreach(server->endpoints, register_endpoint, dev);
+	hfp_sco_register_endpoints(&dev->sco);
 
 	return;
 
@@ -959,6 +713,40 @@ struct telephony_callbacks hfp_callbacks = {
 	.call_hangup = call_hangup,
 };
 
+static void req_codec_connection_complete(enum hfp_result res,
+						enum hfp_error cme_err,
+						void *user_data)
+{
+	struct hfp_device *dev = user_data;
+
+	/* The connect may be gone already, e.g. after a timeout */
+	if (res != HFP_RESULT_OK)
+		hfp_sco_connect_complete(dev->sco.pending_connect, -EIO);
+}
+
+static bool hfp_hf_request_codec(struct hfp_sco *sco,
+					struct hfp_sco_connect *conn)
+{
+	struct hfp_device *dev = sco->user_data;
+
+	return hfp_hf_request_codec_connection(dev->hf,
+					req_codec_connection_complete, dev);
+}
+
+static struct hfp_sco *hfp_hf_get_sco(struct btd_service *service)
+{
+	struct hfp_device *dev = btd_service_get_user_data(service);
+
+	return &dev->sco;
+}
+
+static const struct hfp_sco_ops hfp_hf_sco_ops = {
+	.uuid		= HFP_AG_UUID,
+	.endpoint_uuid	= HFP_HS_UUID,
+	.get_sco	= hfp_hf_get_sco,
+	.request_codec	= hfp_hf_request_codec,
+};
+
 static int hfp_connect(struct btd_service *service)
 {
 	struct hfp_device *dev;
@@ -1046,8 +834,8 @@ static int hfp_probe(struct btd_service *service)
 		return -EINVAL;
 
 	dev->telephony = telephony_new(service, dev, &hfp_callbacks);
-	/* Use CVSD codec by default */
-	dev->codec = 1;
+	hfp_sco_init(&dev->sco, &hfp_hf_sco_ops, device,
+				telephony_get_path(dev->telephony), dev);
 	btd_service_set_user_data(service, dev);
 	telephony_add_uri_scheme(dev->telephony, URI);
 
@@ -1067,6 +855,7 @@ static void hfp_remove(struct btd_service *service)
 	pending = dev->io && !dev->hf;
 
 	device_destroy(dev);
+	hfp_sco_deinit(&dev->sco);
 	telephony_free(dev->telephony);
 
 	if (pending) {
@@ -1222,418 +1011,6 @@ static GIOChannel *server_socket(struct btd_adapter *adapter)
 	return io;
 }
 
-static gboolean sco_io_cb(GIOChannel *chan, GIOCondition cond, void *data)
-{
-	struct hfp_device *dev = data;
-
-	if (cond & G_IO_NVAL)
-		return FALSE;
-
-	DBG("sco connection released");
-	g_io_channel_shutdown(dev->sco_io, TRUE, NULL);
-	g_io_channel_unref(dev->sco_io);
-	dev->sco_io = NULL;
-
-	/* The remote end hung up the SCO connection instead of us
-	 * releasing it locally, e.g. via Suspend/Release on the media
-	 * transport. Notify the transport so it can update its state
-	 * and release/suspend accordingly.
-	 */
-	if (dev->sco_closed_cb)
-		dev->sco_closed_cb(dev, dev->sco_closed_data);
-
-	return FALSE;
-}
-
-static void sco_connect_cb(GIOChannel *io, GError *err, gpointer user_data)
-{
-	struct connect_data *connect_data = user_data;
-	bdaddr_t src, dst;
-	char addr[18];
-	uint16_t handle;
-	struct btd_adapter *adapter;
-	struct btd_device *device;
-	struct btd_service *service;
-	struct hfp_device *dev;
-	struct hfp_server *server;
-	struct media_endpoint *endpoint = NULL;
-	GSList *l;
-	char *path = NULL;
-	uint16_t imtu, omtu;
-
-	if (connect_data->completed) {
-		if (io)
-			g_io_channel_shutdown(io, TRUE, NULL);
-		return;
-	}
-
-	if (err) {
-		error("Connecting failed: %s\n", err->message);
-		sco_connect_complete(connect_data, -EIO);
-		return;
-	}
-
-	if (!bt_io_get(io, &err,
-			BT_IO_OPT_SOURCE_BDADDR, &src,
-			BT_IO_OPT_DEST_BDADDR, &dst,
-			BT_IO_OPT_DEST, addr,
-			BT_IO_OPT_HANDLE, &handle,
-			BT_IO_OPT_IMTU, &imtu,
-			BT_IO_OPT_OMTU, &omtu,
-			BT_IO_OPT_INVALID)) {
-		error("Unable to get destination address: %s\n", err->message);
-		g_clear_error(&err);
-		sco_connect_complete(connect_data, -EIO);
-		return;
-	}
-
-	DBG("Successfully connected to %s. handle=%u imtu=%u omtu=%u",
-						addr, handle, imtu, omtu);
-
-	adapter = adapter_find(&src);
-	if (!adapter) {
-		sco_connect_complete(connect_data, -EIO);
-		return;
-	}
-
-	device = btd_adapter_find_device(adapter, &dst, BDADDR_BREDR);
-	if (!device) {
-		sco_connect_complete(connect_data, -EIO);
-		return;
-	}
-
-	service = btd_device_get_service(device, HFP_AG_UUID);
-	if (!service) {
-		sco_connect_complete(connect_data, -EIO);
-		return;
-	}
-
-	dev = btd_service_get_user_data(service);
-
-	server = find_server(servers, adapter);
-	if (server == NULL) {
-		sco_connect_complete(connect_data, -EIO);
-		return;
-	}
-
-	for (l = server->endpoints; l; l = l->next) {
-		if (media_endpoint_get_codec(l->data) == dev->codec) {
-			endpoint = l->data;
-			break;
-		}
-	}
-	if (endpoint == NULL) {
-		sco_connect_complete(connect_data, -EIO);
-		return;
-	}
-
-	path = make_endpoint_path(dev->telephony, dev->codec);
-	if (path == NULL) {
-		error("Could not allocate path for remote %s",
-			device_get_path(telephony_get_device(dev->telephony)));
-		sco_connect_complete(connect_data, -ENOMEM);
-		return;
-	}
-
-	if (!hfp_hf_set_configuration(endpoint, path, NULL, dev, NULL)) {
-		free(path);
-		sco_connect_complete(connect_data, -EIO);
-		return;
-	}
-	free(path);
-
-	dev->imtu = imtu;
-	dev->omtu = omtu;
-	dev->sco_io = g_io_channel_ref(io);
-
-	g_io_add_watch(io, G_IO_ERR | G_IO_HUP | G_IO_NVAL,
-				(GIOFunc) sco_io_cb, dev);
-
-	sco_connect_complete(connect_data, 0);
-}
-
-static void confirm_cb(GIOChannel *io, gpointer user_data)
-{
-	bdaddr_t src, dst;
-	char address[18];
-	struct btd_device *device;
-	struct btd_service *service;
-	struct hfp_device *dev = NULL;
-	struct connect_data *connect_data;
-	int voice;
-	GError *err = NULL;
-
-	if (!bt_io_get(io, &err,
-			BT_IO_OPT_SOURCE_BDADDR, &src,
-			BT_IO_OPT_DEST_BDADDR, &dst,
-			BT_IO_OPT_DEST, address,
-			BT_IO_OPT_INVALID)) {
-		error("Unable to get destination address: %s", err->message);
-		g_clear_error(&err);
-		goto drop;
-	}
-
-	DBG("Incoming SCO connection from %s", address);
-
-	device = btd_adapter_find_device(adapter_find(&src), &dst,
-								BDADDR_BREDR);
-	if (!device)
-		goto drop;
-
-	service = btd_device_get_service(device, HFP_AG_UUID);
-	if (!service)
-		goto drop;
-
-	dev = btd_service_get_user_data(service);
-	connect_data = dev->pending_connect;
-
-	if (!connect_data) {
-		connect_data = g_new0(struct connect_data, 1);
-		connect_data->dev = dev;
-		connect_data->ref_count = 1;
-		dev->pending_connect = connect_data;
-	} else if (connect_data->source_id) {
-		g_source_remove(connect_data->source_id);
-		connect_data->source_id = 0;
-	}
-
-	voice = dev->codec == 1 ? BT_VOICE_CVSD_16BIT : BT_VOICE_TRANSPARENT;
-
-	if (!bt_io_set(io, &err, BT_IO_OPT_VOICE, voice, BT_IO_OPT_INVALID)) {
-		error("Could not set voice settings on SCO IO: %s",
-								err->message);
-		g_error_free(err);
-		goto drop;
-	}
-
-	if (!bt_io_accept(io, sco_connect_cb, connect_data_ref(connect_data),
-						connect_data_unref, &err)) {
-		connect_data_unref(connect_data);
-		error("bt_io_accept() failed: %s", err->message);
-		g_error_free(err);
-		goto drop;
-	}
-
-	return;
-
-drop:
-	if (dev && dev->pending_connect)
-		sco_connect_complete(dev->pending_connect, -EIO);
-	g_io_channel_shutdown(io, TRUE, NULL);
-}
-
-bool hfp_hf_sco_listen(struct btd_adapter *adapter, void *endpoint)
-{
-	struct hfp_server *server;
-	GError *err = NULL;
-
-	DBG("path %s, codec %u", adapter_get_path(adapter),
-					media_endpoint_get_codec(endpoint));
-
-	server = find_server(servers, adapter);
-	if (server == NULL)
-		return false;
-
-	server->endpoints = g_slist_append(server->endpoints, endpoint);
-
-	if (server->sco_io)
-		return true;
-
-	server->sco_io = bt_io_listen(NULL, confirm_cb, NULL, NULL,
-				&err,
-				BT_IO_OPT_SOURCE_BDADDR,
-				btd_adapter_get_address(server->adapter),
-				BT_IO_OPT_INVALID);
-	if (server->sco_io) {
-		DBG("SCO server started");
-		return true;
-	}
-
-	server->endpoints = g_slist_remove(server->endpoints, endpoint);
-	error("%s", err->message);
-	g_error_free(err);
-
-	return false;
-}
-
-void hfp_hf_sco_remove(struct btd_adapter *adapter, void *endpoint)
-{
-	struct hfp_server *server;
-
-	DBG("path %s, codec %u", adapter_get_path(adapter),
-					media_endpoint_get_codec(endpoint));
-
-	server = find_server(servers, adapter);
-	if (server == NULL) {
-		error("No server for %s codec %u", adapter_get_path(adapter),
-					media_endpoint_get_codec(endpoint));
-		return;
-	}
-
-	server->endpoints = g_slist_remove(server->endpoints, endpoint);
-
-	if (server->sco_io && g_slist_length(server->endpoints) == 0) {
-		g_io_channel_shutdown(server->sco_io, TRUE, NULL);
-		g_io_channel_unref(server->sco_io);
-		server->sco_io = NULL;
-		DBG("SCO server stopped");
-	}
-}
-
-struct btd_device *hfp_hf_get_device(struct hfp_device *dev)
-{
-	return telephony_get_device(dev->telephony);
-}
-
-int hfp_hf_device_get_fd(struct hfp_device *dev)
-{
-	if (!dev->sco_io)
-		return -1;
-
-	return g_io_channel_unix_get_fd(dev->sco_io);
-}
-
-uint16_t hfp_hf_device_get_imtu(struct hfp_device *dev)
-{
-	return dev->imtu;
-}
-
-uint16_t hfp_hf_device_get_omtu(struct hfp_device *dev)
-{
-	return dev->omtu;
-}
-
-static void req_codec_connection_complete(enum hfp_result res,
-						enum hfp_error cme_err,
-						void *user_data)
-{
-	struct connect_data *connect_data = user_data;
-
-	if (res != HFP_RESULT_OK)
-		sco_connect_complete(connect_data, -EIO);
-}
-
-static gboolean sco_start_cb(gpointer data)
-{
-	struct connect_data *connect_data = data;
-
-	connect_data->source_id = 0;
-	sco_connect_complete(connect_data, 0);
-
-	return FALSE;
-}
-
-unsigned int hfp_hf_sco_start(struct hfp_device *dev, void *cb,
-				void *user_data, const void *resume_token)
-{
-	bdaddr_t src, dst;
-	struct connect_data *connect_data;
-	GError *err = NULL;
-	GIOChannel *io;
-
-	DBG("codec %u", dev->codec);
-
-	if (dev->pending_connect) {
-		error("SCO connect already in progress");
-		return 0;
-	}
-
-	connect_data = g_new0(struct connect_data, 1);
-	connect_data->dev = dev;
-	connect_data->cb = cb;
-	connect_data->cb_user_data = user_data;
-	connect_data->resume_token = resume_token;
-	connect_data->ref_count = 1;
-	dev->pending_connect = connect_data;
-
-	src = telephony_get_src(dev->telephony);
-	dst = telephony_get_dst(dev->telephony);
-	if (!dev->sco_io) {
-		if (hfp_hf_request_codec_connection(dev->hf,
-						req_codec_connection_complete,
-						connect_data))
-			goto done;
-
-		connect_data_ref(connect_data);
-		io = bt_io_connect(sco_connect_cb, connect_data,
-			connect_data_unref, &err,
-			BT_IO_OPT_SOURCE_BDADDR, &src,
-			BT_IO_OPT_DEST_BDADDR, &dst,
-			BT_IO_OPT_SEC_LEVEL, BT_IO_SEC_MEDIUM,
-			BT_IO_OPT_INVALID);
-		if (!io) {
-			error("%s", err->message);
-			g_error_free(err);
-			dev->pending_connect = NULL;
-			connect_data_unref(connect_data);
-			connect_data_unref(connect_data);
-			return 0;
-		}
-
-		connect_data->io = io;
-	} else {
-		connect_data->source_id = g_idle_add_full(
-					G_PRIORITY_DEFAULT_IDLE, sco_start_cb,
-					connect_data_ref(connect_data),
-					connect_data_unref);
-	}
-
-done:
-	return (++dev->resume_id);
-}
-
-bool hfp_hf_sco_cancel(struct hfp_device *dev, unsigned int id,
-						const void *resume_token)
-{
-	if (!dev->pending_connect || dev->resume_id != id)
-		return false;
-
-	/*
-	 * dev->resume_id is a device-wide counter shared by every codec's
-	 * transport, while id may also be an unrelated g_idle_add() source
-	 * id from a sibling transport's pending suspend. Require the caller
-	 * to also present the same resume_token that was passed to
-	 * hfp_hf_sco_start(), so a numeric collision between the two id
-	 * spaces can never cause this resume to be mistaken for that
-	 * suspend (or vice versa).
-	 */
-	if (dev->pending_connect->resume_token != resume_token)
-		return false;
-
-	/*
-	 * The underlying SCO connect/codec negotiation cannot be aborted
-	 * cleanly, so just detach the callback: the operation still runs
-	 * to completion, but will no longer touch the (about to be freed)
-	 * owner once hfp_hf_sco_start() handed out this id.
-	 */
-	dev->pending_connect->cb = NULL;
-	dev->pending_connect->cb_user_data = NULL;
-	dev->pending_connect->resume_token = NULL;
-
-	return true;
-}
-
-unsigned int hfp_hf_sco_stop(struct hfp_device *dev)
-{
-	if (!dev->sco_io)
-		return 0;
-
-	DBG("codec %u", dev->codec);
-
-	g_io_channel_shutdown(dev->sco_io, TRUE, NULL);
-	g_io_channel_unref(dev->sco_io);
-	dev->sco_io = NULL;
-
-	return dev->resume_id;
-}
-
-void hfp_hf_set_sco_closed_cb(struct hfp_device *dev,
-				hfp_hf_sco_closed_cb cb, void *user_data)
-{
-	dev->sco_closed_cb = cb;
-	dev->sco_closed_data = user_data;
-}
-
 static int hfp_adapter_probe(struct btd_profile *p,
 				struct btd_adapter *adapter)
 {
@@ -1688,11 +1065,6 @@ static void hfp_adapter_remove(struct btd_profile *p,
 	if (!server)
 		return;
 
-	if (server->sco_io) {
-		g_io_channel_shutdown(server->sco_io, TRUE, NULL);
-		g_io_channel_unref(server->sco_io);
-	}
-
 	if (server->io) {
 		g_io_channel_shutdown(server->io, TRUE, NULL);
 		g_io_channel_unref(server->io);
@@ -1729,12 +1101,15 @@ static struct btd_profile hfp_hf_profile = {
 
 static int hfp_init(void)
 {
+	hfp_sco_register(&hfp_hf_sco_ops);
+
 	return btd_profile_register(&hfp_hf_profile);
 }
 
 static void hfp_exit(void)
 {
 	btd_profile_unregister(&hfp_hf_profile);
+	hfp_sco_unregister(&hfp_hf_sco_ops);
 }
 
 BLUETOOTH_PLUGIN_DEFINE(hfp, VERSION, BLUETOOTH_PLUGIN_PRIORITY_DEFAULT,
