@@ -2984,8 +2984,14 @@ bool hfp_hf_session(struct hfp_hf *hfp)
 	DBG(hfp, "");
 
 	hfp->hf_features = HFP_HF_FEATURES;
-	if (hfp->callbacks->get_codecs && hfp->callbacks->select_codec)
-		hfp->hf_features |= HFP_HF_FEAT_CODEC_NEGOTIATION;
+	if (hfp->callbacks->get_codecs && hfp->callbacks->select_codec) {
+		uint8_t codecs[UINT8_MAX];
+
+		/* Without any codec, AT+BAC can't be sent */
+		if (hfp->callbacks->get_codecs(codecs, UINT8_MAX,
+						hfp->callbacks_data) > 0)
+			hfp->hf_features |= HFP_HF_FEAT_CODEC_NEGOTIATION;
+	}
 
 	if (!hfp_hf_register(hfp, slc_brsf_cb, "+BRSF", hfp, NULL))
 		return false;
