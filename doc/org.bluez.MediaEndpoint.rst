@@ -55,6 +55,20 @@ be configured and the properties must contain the following properties:
 
 	See **org.bluez.MediaTransport(5)** QoS property.
 
+For HFP endpoints (UUIDs HFP HF and AG), the method is only available on
+remote endpoints. The codec is selected by the remote endpoint and the
+properties are ignored. The method sets up the SCO link, creates the transport
+and calls SetConfiguration on a local endpoint. The endpoint argument selects the local endpoint, which must be
+registered for the same codec, or "/" to use the first one registered for the
+codec. The reply is sent once the SCO link is established, without waiting for
+the local endpoint to accept the configuration.
+
+Possible errors for HFP endpoints:
+	:org.bluez.Error.InvalidArguments:
+	:org.bluez.Error.InProgress:
+	:org.bluez.Error.NotSupported:
+	:org.bluez.Error.Failed:
+
 Possible errors for A2DP endpoints:
 	:org.bluez.Error.A2DP.InvalidCodecType:
 	:org.bluez.Error.A2DP.NotSupportedCodecType:
