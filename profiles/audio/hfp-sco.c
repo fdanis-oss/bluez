@@ -42,6 +42,9 @@
 
 #define MEDIA_ENDPOINT_INTERFACE "org.bluez.MediaEndpoint1"
 
+/* Seconds to wait for the peer to confirm the codec selection */
+#define HFP_SCO_CODEC_TIMEOUT	5
+
 struct hfp_sco_connect {
 	struct hfp_sco *sco;
 	void (*cb)(int status, void *data);
@@ -98,8 +101,48 @@ static struct media_endpoint *find_endpoint(struct hfp_sco_server *server,
 	return NULL;
 }
 
+static struct media_endpoint *find_endpoint_path(
+					struct hfp_sco_server *server,
+					const char *uuid, const char *path)
+{
+	GSList *l;
+
+	if (!server)
+		return NULL;
+
+	for (l = server->endpoints; l; l = l->next) {
+		struct media_endpoint *ep = l->data;
+
+		if (strcasecmp(media_endpoint_get_uuid(ep), uuid))
+			continue;
+
+		if (!strcmp(media_endpoint_get_path(ep), path))
+			return ep;
+	}
+
+	return NULL;
+}
+
+/* The endpoint chosen by the client if still registered, else the first one
+ * for the codec.
+ */
+static struct media_endpoint *sco_find_endpoint(struct hfp_sco *sco,
+					struct hfp_sco_server *server)
+{
+	struct media_endpoint *ep;
+
+	if (sco->ep_path) {
+		ep = find_endpoint_path(server, sco->ops->uuid, sco->ep_path);
+		if (ep && media_endpoint_get_codec(ep) == sco->codec)
+			return ep;
+	}
+
+	return find_endpoint(server, sco->ops->uuid, sco->codec);
+}
+
 static struct hfp_sco *find_sco(struct btd_device *device)
 {
+	struct hfp_sco *found = NULL;
 	GSList *l;
 
 	for (l = roles; l; l = l->next) {
@@ -112,11 +155,18 @@ static struct hfp_sco *find_sco(struct btd_device *device)
 			continue;
 
 		sco = ops->get_sco(service);
-		if (sco)
+		if (!sco)
+			continue;
+
+		/* Both roles may exist, prefer the one waiting for SCO */
+		if (sco->pending_connect)
 			return sco;
+
+		if (!found)
+			found = sco;
 	}
 
-	return NULL;
+	return found;
 }
 
 static char *make_endpoint_path(struct hfp_sco *sco, uint8_t codec)
@@ -155,6 +205,12 @@ void hfp_sco_connect_complete(struct hfp_sco_connect *conn, int status)
 		return;
 
 	conn->completed = true;
+	conn->sco->requested_codec = 0;
+
+	if (conn->source_id) {
+		g_source_remove(conn->source_id);
+		conn->source_id = 0;
+	}
 
 	if (conn->sco->pending_connect == conn)
 		conn->sco->pending_connect = NULL;
@@ -253,7 +309,7 @@ static void sco_connect_cb(GIOChannel *io, GError *err, gpointer user_data)
 						addr, handle, imtu, omtu);
 
 	server = find_server(device_get_adapter(sco->device));
-	endpoint = find_endpoint(server, sco->ops->uuid, sco->codec);
+	endpoint = sco_find_endpoint(sco, server);
 	if (!endpoint) {
 		hfp_sco_connect_complete(conn, -EIO);
 		return;
@@ -384,6 +440,8 @@ void hfp_sco_deinit(struct hfp_sco *sco)
 {
 	g_free(sco->path);
 	sco->path = NULL;
+	g_free(sco->ep_path);
+	sco->ep_path = NULL;
 }
 
 bool hfp_sco_listen(struct btd_adapter *adapter, void *endpoint)
@@ -476,6 +534,115 @@ static gboolean get_device(const GDBusPropertyTable *property,
 	return TRUE;
 }
 
+static void ep_set_configuration_complete(int status, void *user_data)
+{
+	DBusMessage *msg = user_data;
+	DBusMessage *reply;
+
+	if (status)
+		reply = btd_error_failed(msg, strerror(-status));
+	else
+		reply = dbus_message_new_method_return(msg);
+
+	g_dbus_send_message(btd_get_dbus_connection(), reply);
+	dbus_message_unref(msg);
+}
+
+static int ep_get_codec(DBusMessage *msg)
+{
+	const char *p = strrchr(dbus_message_get_path(msg), '/');
+	char *end;
+	unsigned long codec;
+
+	if (!p || strncmp(p, "/sep", 4))
+		return -EINVAL;
+
+	codec = strtoul(p + 4, &end, 10);
+	if (*end || !codec || codec > UINT8_MAX)
+		return -EINVAL;
+
+	return codec;
+}
+
+/* The client configures the remote endpoint, which sets up SCO with the
+ * endpoint's codec. The transport is then created as for incoming SCO.
+ */
+static DBusMessage *ep_set_configuration(DBusConnection *conn,
+					DBusMessage *msg, void *user_data)
+{
+	struct hfp_sco *sco = user_data;
+	struct hfp_sco_server *server;
+	struct media_endpoint *prev, *ep = NULL;
+	DBusMessageIter iter;
+	const char *path;
+	int codec;
+
+	if (!dbus_message_iter_init(msg, &iter) ||
+			dbus_message_iter_get_arg_type(&iter) !=
+						DBUS_TYPE_OBJECT_PATH)
+		return btd_error_invalid_args(msg);
+
+	dbus_message_iter_get_basic(&iter, &path);
+
+	codec = ep_get_codec(msg);
+	if (codec < 0)
+		return btd_error_invalid_args(msg);
+
+	server = find_server(device_get_adapter(sco->device));
+
+	/* "/" selects the first local endpoint for the codec */
+	if (strcmp(path, "/")) {
+		ep = find_endpoint_path(server, sco->ops->uuid, path);
+		if (!ep || media_endpoint_get_codec(ep) != codec)
+			return btd_error_invalid_args(msg);
+	} else {
+		ep = find_endpoint(server, sco->ops->uuid, codec);
+		if (!ep)
+			return btd_error_not_supported(msg);
+		path = NULL;
+	}
+
+	if (sco->pending_connect)
+		return btd_error_in_progress(msg);
+
+	/* The transport of a previously chosen endpoint is no longer valid */
+	prev = sco_find_endpoint(sco, server);
+	if (prev && prev != ep) {
+		if (sco->io)
+			sco_close(sco);
+		hfp_sco_clear_configuration(prev, sco->device);
+	}
+
+	g_free(sco->ep_path);
+	sco->ep_path = g_strdup(path);
+
+	/* The existing SCO link uses another codec */
+	if (sco->io && sco->codec != codec)
+		sco_close(sco);
+
+	if (!hfp_sco_set_codec(sco, codec))
+		return btd_error_not_supported(msg);
+
+	sco->requested_codec = codec;
+
+	if (!hfp_sco_start(sco, ep_set_configuration_complete,
+						dbus_message_ref(msg), NULL)) {
+		dbus_message_unref(msg);
+		sco->requested_codec = 0;
+		return btd_error_failed(msg, "Unable to set up SCO");
+	}
+
+	return NULL;
+}
+
+static const GDBusMethodTable ep_methods[] = {
+	{ GDBUS_EXPERIMENTAL_ASYNC_METHOD("SetConfiguration",
+			GDBUS_ARGS({ "endpoint", "o" },
+					{ "properties", "a{sv}" }),
+			NULL, ep_set_configuration) },
+	{ },
+};
+
 static const GDBusPropertyTable ep_properties[] = {
 	{ "UUID", "s", get_uuid, NULL, NULL,
 					G_DBUS_PROPERTY_FLAG_EXPERIMENTAL },
@@ -505,7 +672,7 @@ void hfp_sco_register_endpoints(struct hfp_sco *sco)
 			continue;
 
 		if (!g_dbus_register_interface(btd_get_dbus_connection(), path,
-					MEDIA_ENDPOINT_INTERFACE, NULL,
+					MEDIA_ENDPOINT_INTERFACE, ep_methods,
 					NULL, ep_properties, sco, NULL)) {
 			error("Could not register remote ep %s", path);
 			free(path);
@@ -561,7 +728,7 @@ void hfp_sco_cleanup(struct hfp_sco *sco)
 		 * audio, if any, so it does not linger after the device is
 		 * gone.
 		 */
-		ep = find_endpoint(server, sco->ops->uuid, sco->codec);
+		ep = sco_find_endpoint(sco, server);
 		if (ep)
 			hfp_sco_clear_configuration(ep, sco->device);
 	}
@@ -588,7 +755,7 @@ bool hfp_sco_set_codec(struct hfp_sco *sco, uint8_t codec)
 		 * the previous codec's transport, if any, is no longer
 		 * valid.
 		 */
-		prev = find_endpoint(server, sco->ops->uuid, sco->codec);
+		prev = sco_find_endpoint(sco, server);
 		if (prev)
 			hfp_sco_clear_configuration(prev, sco->device);
 	}
@@ -654,12 +821,30 @@ static gboolean sco_start_cb(gpointer data)
 	return FALSE;
 }
 
+static gboolean sco_codec_timeout_cb(gpointer data)
+{
+	struct hfp_sco_connect *conn = data;
+
+	error("Timeout waiting for codec selection");
+
+	conn->source_id = 0;
+	hfp_sco_connect_complete(conn, -ETIMEDOUT);
+
+	return FALSE;
+}
+
 static bool sco_connect_io(struct hfp_sco_connect *conn)
 {
 	struct hfp_sco *sco = conn->sco;
 	const bdaddr_t *src, *dst;
 	GError *err = NULL;
 	GIOChannel *io;
+
+	/* The codec is selected, stop waiting for the peer */
+	if (conn->source_id) {
+		g_source_remove(conn->source_id);
+		conn->source_id = 0;
+	}
 
 	src = btd_adapter_get_address(device_get_adapter(sco->device));
 	dst = device_get_address(sco->device);
@@ -714,12 +899,45 @@ unsigned int hfp_sco_start(struct hfp_sco *sco, void *cb, void *user_data,
 	sco->pending_connect = conn;
 
 	if (!sco->io) {
-		if (sco->ops->request_codec &&
-				sco->ops->request_codec(sco, conn))
-			goto done;
+		/* A transport is bound to its codec, don't let the role pick
+		 * another one, which would destroy the transport being resumed.
+		 */
+		if (resume_token && !sco->requested_codec)
+			sco->requested_codec = sco->codec;
+
+		if (sco->ops->request_codec) {
+			bool sent;
+
+			/* The request may complete the connect synchronously */
+			connect_ref(conn);
+			sent = sco->ops->request_codec(sco, conn);
+			if (sent && !conn->completed)
+				conn->source_id = g_timeout_add_seconds_full(
+						G_PRIORITY_DEFAULT,
+						HFP_SCO_CODEC_TIMEOUT,
+						sco_codec_timeout_cb,
+						connect_ref(conn),
+						connect_unref);
+			connect_unref(conn);
+
+			if (sent)
+				goto done;
+		}
+		/*
+		 * Without codec negotiation only CVSD can be used, don't open
+		 * SCO with a wide band voice setting the peer didn't agree on.
+		 */
+		if (sco->requested_codec &&
+				sco->requested_codec != HFP_CODEC_CVSD) {
+			sco->pending_connect = NULL;
+			sco->requested_codec = 0;
+			connect_unref(conn);
+			return 0;
+		}
 
 		if (!sco_connect_io(conn)) {
 			sco->pending_connect = NULL;
+			sco->requested_codec = 0;
 			connect_unref(conn);
 			return 0;
 		}

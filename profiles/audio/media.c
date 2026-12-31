@@ -3961,6 +3961,11 @@ uint8_t media_endpoint_get_codec(struct media_endpoint *endpoint)
 	return endpoint->codec;
 }
 
+const char *media_endpoint_get_path(struct media_endpoint *endpoint)
+{
+	return endpoint->path;
+}
+
 struct btd_adapter *media_endpoint_get_btd_adapter(
 					struct media_endpoint *endpoint)
 {

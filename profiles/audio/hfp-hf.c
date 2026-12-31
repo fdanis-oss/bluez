@@ -737,7 +737,7 @@ static struct hfp_sco *hfp_hf_get_sco(struct btd_service *service)
 {
 	struct hfp_device *dev = btd_service_get_user_data(service);
 
-	return &dev->sco;
+	return dev->hf ? &dev->sco : NULL;
 }
 
 static const struct hfp_sco_ops hfp_hf_sco_ops = {

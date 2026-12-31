@@ -220,16 +220,31 @@ static bool hfp_ag_request_codec(struct hfp_sco *sco,
 	if (!n)
 		return false;
 
-	for (i = 0; i < n; i++) {
-		if (codecs[i] == HFP_CODEC_MSBC &&
-				hfp_sco_set_codec(sco, HFP_CODEC_MSBC)) {
-			codec = HFP_CODEC_MSBC;
-			break;
-		}
-	}
+	if (sco->requested_codec) {
+		/* The client asked for a codec the HF did not report */
+		for (i = 0; i < n; i++)
+			if (codecs[i] == sco->requested_codec)
+				break;
 
-	if (codec == HFP_CODEC_CVSD && !hfp_sco_set_codec(sco, codec))
-		return false;
+		if (i == n)
+			return false;
+
+		codec = sco->requested_codec;
+	} else {
+		for (i = 0; i < n; i++) {
+			if (codecs[i] != HFP_CODEC_MSBC)
+				continue;
+
+			if (hfp_sco_set_codec(sco, HFP_CODEC_MSBC)) {
+				codec = HFP_CODEC_MSBC;
+				break;
+			}
+		}
+
+		if (codec == HFP_CODEC_CVSD &&
+				!hfp_sco_set_codec(sco, codec))
+			return false;
+	}
 
 	return hfp_gw_send_bcs(dev->gw, codec);
 }

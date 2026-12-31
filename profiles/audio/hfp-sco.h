@@ -59,6 +59,10 @@ struct hfp_sco {
 	uint16_t imtu;
 	uint16_t omtu;
 	uint8_t codec;
+	/* Local endpoint chosen by the client, NULL for the first one */
+	char *ep_path;
+	/* Codec asked by the client for the next SCO set up, 0 if none */
+	uint8_t requested_codec;
 	unsigned int resume_id;
 	struct hfp_sco_connect *pending_connect;
 	hfp_sco_closed_cb closed_cb;
