@@ -1584,6 +1584,29 @@ static void test_gw_disconnect_close(gconstpointer data)
 	tester_test_passed();
 }
 
+static void test_hf_disconnect_close(gconstpointer data)
+{
+	int sv[2], fd;
+	struct hfp_hf *hf;
+
+	g_assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0,
+								sv) == 0);
+
+	hf = hfp_hf_new(sv[0]);
+	g_assert(hf);
+	hfp_hf_set_close_on_unref(hf, true);
+	g_assert(hfp_hf_disconnect(hf));
+
+	fd = dup(sv[1]);
+	g_assert(fd == sv[0]);
+	hfp_hf_unref(hf);
+	g_assert(fcntl(fd, F_GETFD) >= 0);
+	close(fd);
+	close(sv[1]);
+
+	tester_test_passed();
+}
+
 int main(int argc, char *argv[])
 {
 	tester_init(&argc, &argv);
@@ -1779,6 +1802,9 @@ int main(int argc, char *argv[])
 			NULL, test_hf_session_done,
 			MINIMAL_SLC_SESSION('0', '0', '0', '0'),
 			data_end());
+
+	define_hf_test("/hfp_hf/test_disconnect_close",
+			test_hf_disconnect_close, NULL, NULL, data_end());
 
 	/* Incoming call interrupted - HF */
 	define_hf_test("/HFP/HF/CIT/BV-01-C", test_hf_session,

@@ -2271,7 +2271,13 @@ bool hfp_hf_disconnect(struct hfp_hf *hfp)
 	if (!hfp)
 		return false;
 
-	return io_shutdown(hfp->io);
+	if (!io_shutdown(hfp->io))
+		return false;
+
+	/* The shutdown already closed the descriptor */
+	hfp->close_on_unref = false;
+
+	return true;
 }
 
 static bool call_id_match(const void *data, const void *match_data)
