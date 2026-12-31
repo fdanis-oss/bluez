@@ -150,3 +150,13 @@ Possible values:
 	Bluetooth TX timestamping in media stream sockets is supported by BlueZ
 	and kernel.  Applications may check kernel support for specific
 	timestamp types via SIOCETHTOOL.
+
+:"hfp-hf":
+
+	The Hands-Free (HF) role is provided by BlueZ, endpoints with the
+	Handsfree Audio Gateway UUID can be registered for SCO audio.
+
+:"hfp-ag":
+
+	The Audio Gateway (AG) role is provided by BlueZ, endpoints with the
+	Handsfree UUID can be registered for SCO audio.
