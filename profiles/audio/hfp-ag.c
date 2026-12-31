@@ -32,6 +32,8 @@
 #include "src/service.h"
 #include "src/shared/hfp.h"
 
+#include "hfp-sco.h"
+
 #define HFP_AG_VERSION		0x0109
 #define HFP_AG_DEFAULT_CHANNEL	13
 
@@ -47,13 +49,15 @@
 
 #define HFP_AG_SDP_FEATURES ( \
 	HFP_AG_SDP_ECNR | \
-	HFP_AG_SDP_IN_BAND_RING_TONE \
+	HFP_AG_SDP_IN_BAND_RING_TONE | \
+	HFP_AG_SDP_WIDE_BAND_SPEECH \
 )
 
 #define HFP_AG_FEATURES	( \
 	HFP_AG_FEAT_ECNR | \
 	HFP_AG_FEAT_IN_BAND_RING_TONE | \
 	HFP_AG_FEAT_ENHANCED_CALL_STATUS | \
+	HFP_AG_FEAT_CODEC_NEGOTIATION | \
 	HFP_AG_FEAT_ESCO_S4_T2 \
 )
 
@@ -62,13 +66,13 @@ struct hfp_ag_device {
 	uint16_t		version;
 	GIOChannel		*io;
 	struct hfp_gw		*gw;
+	struct hfp_sco		sco;
 	unsigned int		ref_count;
 };
 
 struct hfp_ag_server {
 	struct btd_adapter	*adapter;
 	GIOChannel		*io;
-	GIOChannel		*sco_io;
 	uint32_t		record_id;
 };
 
@@ -102,6 +106,8 @@ static void device_unref(struct hfp_ag_device *dev)
 static void device_destroy(struct hfp_ag_device *dev)
 {
 	DBG("%s", device_get_path(btd_service_get_device(dev->service)));
+
+	hfp_sco_cleanup(&dev->sco);
 
 	if (dev->gw) {
 		hfp_gw_unref(dev->gw);
@@ -140,6 +146,8 @@ static void hfp_ag_session_ready_cb(enum hfp_result res, enum hfp_error cme_err,
 
 	DBG("%s: Session setup complete",
 		device_get_path(btd_service_get_device(dev->service)));
+
+	hfp_sco_register_endpoints(&dev->sco);
 }
 
 static void hfp_ag_get_indicators_cb(bool *service, bool *call,
@@ -165,12 +173,79 @@ static uint8_t hfp_ag_get_calls_status(void *user_data,
 	return 0;
 }
 
+static void hfp_ag_codec_selected(uint8_t codec, void *user_data)
+{
+	struct hfp_ag_device *dev = user_data;
+
+	DBG("codec %u", codec);
+
+	if (dev->sco.pending_connect)
+		hfp_sco_connect_io(dev->sco.pending_connect);
+}
+
+static void hfp_ag_codec_connection_requested(void *user_data)
+{
+	struct hfp_ag_device *dev = user_data;
+
+	DBG("");
+
+	if (dev->sco.pending_connect)
+		return;
+
+	hfp_sco_start(&dev->sco, NULL, NULL, NULL);
+}
+
 static struct hfp_gw_callbacks gw_session_callbacks = {
 	.get_features = hfp_ag_get_features,
 	.session_ready = hfp_ag_session_ready_cb,
 	.get_indicators = hfp_ag_get_indicators_cb,
 	.get_operator_name = hfp_ag_get_operator_name,
 	.get_calls_status = hfp_ag_get_calls_status,
+	.codec_selected = hfp_ag_codec_selected,
+	.codec_connection_requested = hfp_ag_codec_connection_requested,
+};
+
+static bool hfp_ag_request_codec(struct hfp_sco *sco,
+					struct hfp_sco_connect *conn)
+{
+	struct hfp_ag_device *dev = sco->user_data;
+	uint16_t codecs[UINT8_MAX];
+	uint8_t i, n;
+	uint8_t codec = HFP_CODEC_CVSD;
+
+	if (!dev->gw)
+		return false;
+
+	n = hfp_gw_get_hf_codecs(dev->gw, codecs, UINT8_MAX);
+	if (!n)
+		return false;
+
+	for (i = 0; i < n; i++) {
+		if (codecs[i] == HFP_CODEC_MSBC &&
+				hfp_sco_set_codec(sco, HFP_CODEC_MSBC)) {
+			codec = HFP_CODEC_MSBC;
+			break;
+		}
+	}
+
+	if (codec == HFP_CODEC_CVSD && !hfp_sco_set_codec(sco, codec))
+		return false;
+
+	return hfp_gw_send_bcs(dev->gw, codec);
+}
+
+static struct hfp_sco *hfp_ag_get_sco(struct btd_service *service)
+{
+	struct hfp_ag_device *dev = btd_service_get_user_data(service);
+
+	return dev->gw ? &dev->sco : NULL;
+}
+
+static const struct hfp_sco_ops hfp_ag_sco_ops = {
+	.uuid		= HFP_HS_UUID,
+	.endpoint_uuid	= HFP_AG_UUID,
+	.get_sco	= hfp_ag_get_sco,
+	.request_codec	= hfp_ag_request_codec,
 };
 
 static void hfp_disconnect_watch(void *user_data)
@@ -340,6 +415,7 @@ static int hfp_ag_probe(struct btd_service *service)
 
 	dev->ref_count = 1;
 	dev->service = btd_service_ref(service);
+	hfp_sco_init(&dev->sco, &hfp_ag_sco_ops, device, path, dev);
 	btd_service_set_user_data(service, dev);
 
 	return 0;
@@ -356,6 +432,7 @@ static void hfp_ag_remove(struct btd_service *service)
 	dev = btd_service_get_user_data(service);
 
 	device_destroy(dev);
+	hfp_sco_deinit(&dev->sco);
 	btd_service_unref(service);
 
 	/* A pending connect watch may still hold a reference to dev */
@@ -571,11 +648,6 @@ static void hfp_ag_adapter_remove(struct btd_profile *p,
 	if (!server)
 		return;
 
-	if (server->sco_io) {
-		g_io_channel_shutdown(server->sco_io, TRUE, NULL);
-		g_io_channel_unref(server->sco_io);
-	}
-
 	if (server->io) {
 		g_io_channel_shutdown(server->io, TRUE, NULL);
 		g_io_channel_unref(server->io);
@@ -613,12 +685,15 @@ static struct btd_profile hfp_ag_profile = {
 
 static int hfp_ag_init(void)
 {
+	hfp_sco_register(&hfp_ag_sco_ops);
+
 	return btd_profile_register(&hfp_ag_profile);
 }
 
 static void hfp_ag_exit(void)
 {
 	btd_profile_unregister(&hfp_ag_profile);
+	hfp_sco_unregister(&hfp_ag_sco_ops);
 }
 
 BLUETOOTH_PLUGIN_DEFINE(hfpag, VERSION, BLUETOOTH_PLUGIN_PRIORITY_DEFAULT,

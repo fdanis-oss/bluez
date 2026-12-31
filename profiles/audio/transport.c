@@ -3100,6 +3100,9 @@ static const struct media_transport_ops transport_ops[] = {
 #ifdef HAVE_HFP
 	HFP_OPS(HFP_AG_UUID),
 #endif /* HAVE_HFP */
+#ifdef HAVE_HFP_AG
+	HFP_OPS(HFP_HS_UUID),
+#endif /* HAVE_HFP_AG */
 };
 
 static const struct media_transport_ops *
