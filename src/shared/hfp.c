@@ -30,6 +30,8 @@
 	hfp_debug(_hfp->debug_callback, _hfp->debug_data, "%s:%s() " fmt, \
 						__FILE__, __func__, ## arg)
 
+#define HFP_GW_MAX_CODECS	16
+
 #define HFP_HF_FEATURES	( \
 	HFP_HF_FEAT_ECNR | \
 	HFP_HF_FEAT_3WAY | \
@@ -72,6 +74,10 @@ struct hfp_gw {
 	bool calling_line_id;
 	bool call_waiting_notif;
 	bool nrec;
+
+	uint16_t hf_codecs[HFP_GW_MAX_CODECS];
+	uint8_t hf_codecs_len;
+	unsigned int pending_codec;
 };
 
 typedef void (*ciev_func_t)(uint8_t val, void *user_data);
@@ -951,6 +957,89 @@ bool hfp_gw_unregister(struct hfp_gw *hfp, const char *prefix)
 	return true;
 }
 
+static bool _bac_cmd(struct hfp_context *context,
+				enum hfp_gw_cmd_type type, void *user_data)
+{
+	struct hfp_gw *hfp = user_data;
+	uint16_t codecs[HFP_GW_MAX_CODECS];
+	unsigned int val;
+	uint8_t len = 0;
+
+	if (type != HFP_GW_CMD_TYPE_SET)
+		goto failed;
+
+	while (hfp_context_has_next(context)) {
+		if (!hfp_context_get_number(context, &val) ||
+					val > UINT16_MAX ||
+					len == HFP_GW_MAX_CODECS)
+			goto failed;
+
+		codecs[len++] = val;
+	}
+
+	if (!len)
+		goto failed;
+
+	memcpy(hfp->hf_codecs, codecs, len * sizeof(*codecs));
+	hfp->hf_codecs_len = len;
+
+	hfp_gw_send_result(hfp, HFP_RESULT_OK);
+	return true;
+
+failed:
+	hfp_gw_send_error(hfp, HFP_ERROR_OPERATION_NOT_ALLOWED);
+	return false;
+}
+
+static void bac_cmd(struct hfp_context *context,
+				enum hfp_gw_cmd_type type, void *user_data)
+{
+	struct hfp_gw *hfp = user_data;
+
+	DBG(hfp, "");
+
+	_bac_cmd(context, type, user_data);
+}
+
+static void bcc_cmd(struct hfp_context *context,
+				enum hfp_gw_cmd_type type, void *user_data)
+{
+	struct hfp_gw *hfp = user_data;
+
+	DBG(hfp, "");
+
+	if (type != HFP_GW_CMD_TYPE_COMMAND || !hfp->callbacks ||
+			!hfp->callbacks->codec_connection_requested) {
+		hfp_gw_send_error(hfp, HFP_ERROR_OPERATION_NOT_ALLOWED);
+		return;
+	}
+
+	hfp_gw_send_result(hfp, HFP_RESULT_OK);
+	hfp->callbacks->codec_connection_requested(hfp->callbacks_data);
+}
+
+static void bcs_cmd(struct hfp_context *context,
+				enum hfp_gw_cmd_type type, void *user_data)
+{
+	struct hfp_gw *hfp = user_data;
+	unsigned int val;
+
+	DBG(hfp, "");
+
+	if (type != HFP_GW_CMD_TYPE_SET || !hfp_context_get_number(context,
+							&val) ||
+			!hfp->pending_codec || val != hfp->pending_codec) {
+		hfp_gw_send_error(hfp, HFP_ERROR_OPERATION_NOT_ALLOWED);
+		return;
+	}
+
+	hfp->pending_codec = 0;
+	hfp_gw_send_result(hfp, HFP_RESULT_OK);
+
+	if (hfp->callbacks && hfp->callbacks->codec_selected)
+		hfp->callbacks->codec_selected(val, hfp->callbacks_data);
+}
+
 static void ccwa_cmd(struct hfp_context *context,
 				enum hfp_gw_cmd_type type, void *user_data)
 {
@@ -1251,11 +1340,23 @@ static void nrec_cmd(struct hfp_context *context,
 	hfp_gw_send_error(hfp, HFP_ERROR_OPERATION_NOT_ALLOWED);
 }
 
+static bool codec_negotiation_enabled(struct hfp_gw *hfp)
+{
+	return (hfp->features & HFP_HF_FEAT_CODEC_NEGOTIATION) &&
+			(hfp->gw_features & HFP_AG_FEAT_CODEC_NEGOTIATION);
+}
+
 static void slc_complete(struct hfp_gw *hfp)
 {
 	if (hfp->callbacks && hfp->callbacks->session_ready)
 		hfp->callbacks->session_ready(HFP_RESULT_OK, 0,
 							hfp->callbacks_data);
+
+	if (codec_negotiation_enabled(hfp)) {
+		hfp_gw_register(hfp, bac_cmd, "+BAC", hfp, NULL);
+		hfp_gw_register(hfp, bcc_cmd, "+BCC", hfp, NULL);
+		hfp_gw_register(hfp, bcs_cmd, "+BCS", hfp, NULL);
+	}
 
 	hfp_gw_register(hfp, ccwa_cmd, "+CCWA", hfp, NULL);
 	if ((hfp->features & HFP_HF_FEAT_3WAY) &&
@@ -1359,6 +1460,24 @@ static void slc_cind_test_cmd(struct hfp_context *context,
 	hfp_gw_send_result(hfp, HFP_RESULT_OK);
 }
 
+static void slc_bac_cmd(struct hfp_context *context,
+				enum hfp_gw_cmd_type type, void *user_data)
+{
+	struct hfp_gw *hfp = user_data;
+
+	DBG(hfp, "");
+
+	hfp_gw_unregister(hfp, "+BAC");
+	hfp_gw_register(hfp, slc_cind_test_cmd, "+CIND", hfp, NULL);
+
+	if (!_bac_cmd(context, type, user_data)) {
+		hfp->callbacks->session_ready(HFP_RESULT_ERROR,
+					HFP_ERROR_OPERATION_NOT_ALLOWED,
+					hfp->callbacks_data);
+		return;
+	}
+}
+
 static void slc_brsf_cmd(struct hfp_context *context,
 				enum hfp_gw_cmd_type type, void *user_data)
 {
@@ -1386,7 +1505,10 @@ static void slc_brsf_cmd(struct hfp_context *context,
 	hfp->features = feat;
 
 	hfp_gw_unregister(hfp, "+BRSF");
-	hfp_gw_register(hfp, slc_cind_test_cmd, "+CIND", hfp, NULL);
+	if (codec_negotiation_enabled(hfp))
+		hfp_gw_register(hfp, slc_bac_cmd, "+BAC", hfp, NULL);
+	else
+		hfp_gw_register(hfp, slc_cind_test_cmd, "+CIND", hfp, NULL);
 
 	hfp_gw_send_info(hfp, "+BRSF: %u", hfp->gw_features);
 	hfp_gw_send_result(hfp, HFP_RESULT_OK);
@@ -1424,6 +1546,34 @@ bool hfp_gw_session_register(struct hfp_gw *hfp,
 	}
 
 	hfp_gw_register(hfp, slc_brsf_cmd, "+BRSF", hfp, NULL);
+
+	return true;
+}
+
+uint8_t hfp_gw_get_hf_codecs(struct hfp_gw *hfp, uint16_t *codecs,
+							uint8_t max_codecs)
+{
+	uint8_t len;
+
+	if (!hfp || !codecs)
+		return 0;
+
+	len = hfp->hf_codecs_len < max_codecs ? hfp->hf_codecs_len :
+								max_codecs;
+	memcpy(codecs, hfp->hf_codecs, len * sizeof(*codecs));
+
+	return len;
+}
+
+bool hfp_gw_send_bcs(struct hfp_gw *hfp, uint16_t codec)
+{
+	if (!hfp || !codec_negotiation_enabled(hfp))
+		return false;
+
+	if (!hfp_gw_send_info(hfp, "+BCS: %u", codec))
+		return false;
+
+	hfp->pending_codec = codec;
 
 	return true;
 }

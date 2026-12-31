@@ -166,6 +166,9 @@ struct hfp_gw_callbacks {
 	const char *(*get_operator_name)(void *user_data);
 	uint8_t (*get_calls_status)(void *user_data,
 						struct hfp_gw_call ***calls);
+	/* Optional, used when codec negotiation is supported */
+	void (*codec_selected)(uint8_t codec, void *user_data);
+	void (*codec_connection_requested)(void *user_data);
 };
 
 struct hfp_gw *hfp_gw_new(int fd);
@@ -204,6 +207,10 @@ bool hfp_gw_unregister(struct hfp_gw *hfp, const char *prefix);
 bool hfp_gw_session_register(struct hfp_gw *hfp,
 				struct hfp_gw_callbacks *callbacks,
 				void *callbacks_data);
+
+uint8_t hfp_gw_get_hf_codecs(struct hfp_gw *hfp, uint16_t *codecs,
+							uint8_t max_codecs);
+bool hfp_gw_send_bcs(struct hfp_gw *hfp, uint16_t codec);
 
 bool hfp_context_get_number(struct hfp_context *context,
 							unsigned int *val);

@@ -555,7 +555,8 @@ static uint32_t gw_get_features(void *user_data)
 	if (g_str_equal(test_name, "/hfp_ag/test_session_full"))
 		features |= HFP_AG_FEAT_3WAY | HFP_AG_FEAT_IN_BAND_RING_TONE |
 				HFP_AG_FEAT_REJECT_CALL |
-				HFP_AG_FEAT_ENHANCED_CALL_STATUS;
+				HFP_AG_FEAT_ENHANCED_CALL_STATUS |
+				HFP_AG_FEAT_CODEC_NEGOTIATION;
 
 	return features;
 }
@@ -602,7 +603,19 @@ static uint8_t gw_get_calls_status(void *user_data, struct hfp_gw_call ***calls)
 	return 0;
 }
 
+static void gw_codec_connection_requested(void *user_data)
+{
+	struct context *context = user_data;
+	uint16_t codecs[16];
+
+	g_assert_cmpuint(hfp_gw_get_hf_codecs(context->hfp, codecs,
+						sizeof(codecs)), ==, 2);
+	g_assert_cmpuint(codecs[0], ==, 1);
+	g_assert_cmpuint(codecs[1], ==, 2);
+}
+
 static struct hfp_gw_callbacks gw_session_callbacks = {
+	.codec_connection_requested = gw_codec_connection_requested,
 	.get_features = gw_get_features,
 	.session_ready = gw_session_ready_cb,
 	.get_indicators = gw_get_indicators_cb,
@@ -666,6 +679,8 @@ static void test_gw_session(gconstpointer data)
 #define FULL_GW_SLC_SESSION() \
 	raw_pdu('A', 'T', '+', 'B', 'R', 'S', 'F', '=', \
 		'4', '0', '9', '5', '\r'), \
+	raw_pdu('A', 'T', '+', 'B', 'A', 'C', '=', '1', ',', \
+		'2', '\r'), \
 	raw_pdu('A', 'T', '+', 'C', 'I', 'N', 'D', '=', '?', '\r'), \
 	raw_pdu('A', 'T', '+', 'C', 'I', 'N', 'D', '?', '\r'), \
 	raw_pdu('A', 'T', '+', 'C', 'M', 'E', 'R', '=', \
